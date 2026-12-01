@@ -138,7 +138,7 @@ function findDrift(propertySlug: string, room: string): DriftEntry | undefined {
 // Helpers
 // ---------------------------------------------------------------------------
 
-const KNOWN_PREFIXES = ["LL", "TheO", "MH", "CC", "TC", "23", "TA", "Ruby"];
+const KNOWN_PREFIXES = ["LL", "TheO", "TO", "MH", "CC", "TC", "23", "TA", "Ruby"];
 
 function findRoomByName(
   property: SoTProperty,
@@ -208,7 +208,7 @@ function parsePrefix(internalName: string): ParsedPrefix {
       error: `Prefix ${rawPrefix} not mapped`,
     };
   }
-  return { prefix, rest: rawRest.trim() };
+  return { prefix: prefix === "TO" ? "TheO" : prefix, rest: rawRest.trim() };
 }
 
 // ---------------------------------------------------------------------------

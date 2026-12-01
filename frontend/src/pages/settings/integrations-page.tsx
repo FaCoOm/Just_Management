@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { proposeBrowserTitle } from "@/lib/repositories/rest-repositories";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -124,6 +125,11 @@ export function IntegrationsPage() {
   const [runDryRun, setRunDryRun] = useState(true);
   const [connectionKey, setConnectionKey] = useState("");
   const [operatorPassword, setOperatorPassword] = useState("");
+  const [approvalAccount, setApprovalAccount] = useState("");
+  const [approvalListing, setApprovalListing] = useState("");
+  const [approvalTitle, setApprovalTitle] = useState("");
+  const [approvalStatus, setApprovalStatus] = useState("");
+  const [approvalBusy, setApprovalBusy] = useState(false);
 
   const onOperatorLogin = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -184,6 +190,31 @@ export function IntegrationsPage() {
             Connect Google services through withone, inspect pipeline readiness, upload CSV files, and run ingestion sources from one operator surface.
           </p>
         </div>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>Propose Airbnb title change</CardTitle>
+            <CardDescription>Creates a pending request for Just Automate. An operator must fetch, review, and approve it in an authenticated Airbnb host tab. Use public listing text only.</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <form className="grid gap-3" onSubmit={async event => {
+              event.preventDefault();
+              if (!authenticated || approvalBusy) return;
+              setApprovalBusy(true);
+              try {
+                const result = await proposeBrowserTitle({ sourceAccount: approvalAccount.trim(), listingId: approvalListing.trim(), title: approvalTitle.trim() });
+                setApprovalStatus(`Request ${result.request.id} is pending in Just Automate. Airbnb has not been changed.`);
+              } catch { setApprovalStatus("Could not create request. Check the operator session, account, listing ID, and public title."); }
+              finally { setApprovalBusy(false); }
+            }}>
+              <Label>Source account<Input required value={approvalAccount} onChange={event => setApprovalAccount(event.target.value)} disabled={!authenticated || approvalBusy} /></Label>
+              <Label>Airbnb listing ID<Input required pattern="[0-9]{5,}" value={approvalListing} onChange={event => setApprovalListing(event.target.value)} disabled={!authenticated || approvalBusy} /></Label>
+              <Label>Proposed public title<Input required maxLength={50} value={approvalTitle} onChange={event => setApprovalTitle(event.target.value)} disabled={!authenticated || approvalBusy} /></Label>
+              <Button type="submit" disabled={!authenticated || approvalBusy}>{approvalBusy ? "Creating request..." : "Create pending approval"}</Button>
+              <p role="status">{approvalStatus || (authenticated ? "No request created yet." : "Sign in with Operator Access to create proposals.")}</p>
+            </form>
+          </CardContent>
+        </Card>
 
         <Card>
           <CardHeader>

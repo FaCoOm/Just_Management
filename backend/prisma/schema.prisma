@@ -63,6 +63,20 @@ enum FolioLineItemKind {
   credit
 }
 
+// Independent of listing metadata, which can be replaced by ingestion and seed jobs.
+model browser_approvals {
+  id             String   @id @db.Uuid
+  source_account String
+  listing_id     String
+  proposal       Json
+  status         String   @default("pending")
+  claim_hash     String?
+  created_at     DateTime @default(now()) @db.Timestamptz(6)
+  updated_at     DateTime @updatedAt @db.Timestamptz(6)
+
+  @@index([source_account, status])
+}
+
 model properties {
   id          String   @id @default(uuid()) @db.Uuid
   name        String
@@ -407,8 +421,8 @@ model reservation_external_refs {
 
   @@index([reservation_id])
   @@index([channel_listing_id])
-  @@index([channel_id, external_account_id, provider_reservation_id], map: "refs_provider_res_idx")
-  @@index([channel_id, external_account_id, confirmation_code], map: "refs_confirmation_idx")
+  @@unique([channel_id, external_account_id, provider_reservation_id], map: "refs_provider_res_unique")
+  @@unique([channel_id, external_account_id, confirmation_code], map: "refs_confirmation_unique")
 }
 
 model stay_experiences {
@@ -483,8 +497,8 @@ model provider_reservation_import_rows {
   child_count                 Int       @default(0)
   infant_count                Int       @default(0)
   guest_count                 Int       @default(0)
-  check_in_date               DateTime  @db.Date
-  check_out_date              DateTime  @db.Date
+  check_in_date               DateTime? @db.Date
+  check_out_date              DateTime? @db.Date
   booked_at                   DateTime? @db.Timestamptz(6)
   provider_listing_id         String?
   listing_alias_value         String?
@@ -524,8 +538,13 @@ model sync_runs {
   started_at        DateTime  @default(now()) @db.Timestamptz(6)
   finished_at       DateTime? @db.Timestamptz(6)
   config_snapshot   Json      @default("{}")
+  idempotency_key   String?
+  request_hash      String?
+  response_summary  Json?
 
   sync_dead_letters sync_dead_letters[]
+
+  @@unique([source_account, endpoint, idempotency_key], map: "sync_runs_idempotency_unique")
 }
 
 model sync_dead_letters {

@@ -5,6 +5,11 @@ export interface ListingSourceRow {
   internalName: string | null;
   providerListingId: string | null;
   location: string;
+  status?: string;
+  publicUrl?: string;
+  hostEditorUrl?: string;
+  listingType?: string;
+  extractedAt?: string;
   sourceRowNumber: number;
   rawPayload: Record<string, unknown>;
 }
@@ -21,7 +26,9 @@ export interface ReservationSourceRow {
   adultCount: number;
   childCount: number;
   infantCount: number;
+  observedGuestCounts: { adult: boolean; child: boolean; infant: boolean };
   listingTitle: string | null;
+  providerListingId: string | null;
   sourceRowNumber: number;
   rawPayload: Record<string, unknown>;
 }
@@ -108,6 +115,13 @@ function normalizeDateValue(value: unknown, includeTime = false): string {
 }
 
 export function parseSourceFile(buffer: Buffer, mimeType: string, filename?: string): Record<string, unknown>[] {
+  if (mimeType === "application/json") {
+    const rows: unknown = JSON.parse(buffer.toString("utf8"));
+    if (!Array.isArray(rows) || rows.some((row) => !row || typeof row !== "object" || Array.isArray(row))) {
+      throw new Error("records must be an array of objects.");
+    }
+    return rows as Record<string, unknown>[];
+  }
   const isZip = buffer.length > 4 && buffer[0] === 0x50 && buffer[1] === 0x4b;
   const isExcel = isZip || mimeType.includes("excel") || mimeType.includes("spreadsheetml") || (filename && /\.(xlsx|xls)$/i.test(filename));
   const isCsv = !isExcel;
@@ -163,9 +177,14 @@ export function extractListings(rows: Record<string, unknown>[]): ListingSourceR
 
     return {
       title: getNormalizedValue(normalizedRow, ["name", "title"]),
-      internalName: getNormalizedValue(normalizedRow, ["internal name", "internal_name"]) || null,
-      providerListingId: getNormalizedValue(normalizedRow, ["listing id", "id"]) || null,
+      internalName: getNormalizedValue(normalizedRow, ["internalname", "internal name", "internal_name"]).replace(/^TO(?=[.\s_-])/i, "TheO") || null,
+      providerListingId: getNormalizedValue(normalizedRow, ["providerlistingid", "provider_listing_id", "listingid", "listing id", "id"]) || null,
       location: getNormalizedValue(normalizedRow, ["location", "city"]),
+      status: getNormalizedValue(normalizedRow, ["status"]) || undefined,
+      publicUrl: getNormalizedValue(normalizedRow, ["publicurl", "public_url", "public url"]) || undefined,
+      hostEditorUrl: getNormalizedValue(normalizedRow, ["hosteditorurl", "host_editor_url", "host editor url"]) || undefined,
+      listingType: getNormalizedValue(normalizedRow, ["listingtype", "listing_type", "type"]) || undefined,
+      extractedAt: getNormalizedValue(normalizedRow, ["extractedat", "extracted_at", "extracted at"]) || undefined,
       sourceRowNumber: index + 2, // Assuming 1 header row
       rawPayload: row,
     };
@@ -180,24 +199,30 @@ export function extractReservations(rows: Record<string, unknown>[]): Reservatio
     }
 
     return {
-      confirmationCode: getNormalizedValue(normalizedRow, ["confirmation code"]) || null,
-      providerReservationId: getNormalizedValue(normalizedRow, ["reservation id"]) || null,
-      guestName: getNormalizedValue(normalizedRow, ["guest name", "guest"]),
-      guestPhone: getNormalizedValue(normalizedRow, ["phone", "guest phone", "contact"]) || null,
+      confirmationCode: getNormalizedValue(normalizedRow, ["confirmationcode", "confirmation_code", "confirmation code"]) || null,
+      providerReservationId: getNormalizedValue(normalizedRow, ["providerreservationid", "provider_reservation_id", "reservation id"]) || null,
+      guestName: getNormalizedValue(normalizedRow, ["guestname", "guest name", "guest"]),
+      guestPhone: getNormalizedValue(normalizedRow, ["guestphone", "phone", "guest phone", "contact"]) || null,
       rawStatus: getNormalizedValue(normalizedRow, ["status"]),
       checkInDate:
         normalizeDateValue(
-          normalizedRow["start date"] ?? normalizedRow["check in"] ?? normalizedRow["check-in"],
+          normalizedRow["checkindate"] ?? normalizedRow["check_in_date"] ?? normalizedRow["checkin"] ?? normalizedRow["start date"] ?? normalizedRow["check in"] ?? normalizedRow["check-in"],
         ) || null,
       checkOutDate:
         normalizeDateValue(
-          normalizedRow["end date"] ?? normalizedRow["check out"] ?? normalizedRow["checkout"] ?? normalizedRow["check-out"],
+          normalizedRow["checkoutdate"] ?? normalizedRow["check_out_date"] ?? normalizedRow["checkout"] ?? normalizedRow["end date"] ?? normalizedRow["check out"] ?? normalizedRow["check-out"],
         ) || null,
-      bookedAt: normalizeDateValue(normalizedRow["booked at"] ?? normalizedRow["booked"], true) || null,
-      adultCount: parseInt(getNormalizedValue(normalizedRow, ["adults", "# of adults"]) || "1", 10) || 1,
-      childCount: parseInt(getNormalizedValue(normalizedRow, ["children", "# of children"]) || "0", 10) || 0,
-      infantCount: parseInt(getNormalizedValue(normalizedRow, ["infants", "# of infants"]) || "0", 10) || 0,
-      listingTitle: getNormalizedValue(normalizedRow, ["listing", "listing title"]) || null,
+      bookedAt: normalizeDateValue(normalizedRow["bookedat"] ?? normalizedRow["booked at"] ?? normalizedRow["booked"], true) || null,
+      adultCount: Number(getNormalizedValue(normalizedRow, ["adultcount", "adult_count", "adults", "# of adults"]) || "1"),
+      childCount: Number(getNormalizedValue(normalizedRow, ["childcount", "child_count", "children", "# of children"]) || "0"),
+      infantCount: Number(getNormalizedValue(normalizedRow, ["infantcount", "infant_count", "infants", "# of infants"]) || "0"),
+      observedGuestCounts: {
+        adult: getNormalizedValue(normalizedRow, ["adultcount", "adult_count", "adults", "# of adults"]) !== "",
+        child: getNormalizedValue(normalizedRow, ["childcount", "child_count", "children", "# of children"]) !== "",
+        infant: getNormalizedValue(normalizedRow, ["infantcount", "infant_count", "infants", "# of infants"]) !== "",
+      },
+      listingTitle: getNormalizedValue(normalizedRow, ["listingtitle", "listing", "listing title"]) || null,
+      providerListingId: getNormalizedValue(normalizedRow, ["providerlistingid", "provider_listing_id", "listingid", "listing id"]) || null,
       sourceRowNumber: index + 2,
       rawPayload: row,
     };

@@ -30,6 +30,13 @@ import type { ReservationCreateInput, RoomStatus } from "@/types/database";
 
 type FetchFn = typeof fetch;
 
+export async function proposeBrowserTitle(input: { sourceAccount: string; listingId: string; title: string }): Promise<{ request: { id: string } }> {
+  return postJson('/api/operator/browser-approvals', {
+    sourceAccount: input.sourceAccount, listingId: input.listingId,
+    section: 'title', profile: { titleSection: { mainTitle: input.title } },
+  });
+}
+
 // Use the global fetch API (Node 18+ or browser).
 // In Vite dev, calls are proxied; in production, point at the deployed API.
 const apiFetch: FetchFn = (...args) => fetch(...args);
