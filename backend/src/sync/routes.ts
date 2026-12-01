@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { type NextFunction, type Request, type Response, type Router } from "express";
 import { type Prisma, type PrismaClient } from "@prisma/client";
 import { createRequest, type GuestRequestPrisma } from "../services/guest-request-service";
@@ -18,6 +19,35 @@ function route(handler: (req: Request, res: Response) => Promise<void>) {
 
 function accountFilter(sourceAccount: string): Prisma.reservationsWhereInput {
   return { reservation_external_refs: { some: { channel: { slug: "airbnb" }, external_account: { account_key: sourceAccount } } } };
+}
+
+function parseIdempotencyKey(raw: string | undefined): { ok: true; key: string | null } | { ok: false } {
+  if (raw === undefined) return { ok: true, key: null };
+  const key = raw.trim();
+  if (key.length === 0 || key.length > 128 || !/^[\x20-\x7E]+$/.test(key)) return { ok: false };
+  return { ok: true, key };
+}
+
+function hashGuestRequest(input: {
+  sourceAccount: string;
+  reservation_id: string;
+  request_type: string;
+  priority: string | null;
+  description: string | null;
+  notes: string | null;
+}): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        sourceAccount: input.sourceAccount,
+        reservation_id: input.reservation_id.toLowerCase(),
+        request_type: input.request_type.trim(),
+        priority: input.priority ?? "medium",
+        description: input.description,
+        notes: input.notes,
+      }),
+    )
+    .digest("hex");
 }
 
 export function registerSyncRoutes(
@@ -83,6 +113,10 @@ export function registerSyncRoutes(
   }));
 
   router.post("/guest-requests", requireSyncScope("guest-requests:write"), requireSyncAccount, route(async (req, res) => {
+    const parsedKey = parseIdempotencyKey(req.get("Idempotency-Key"));
+    if (!parsedKey.ok) {
+      res.status(400).json({ error: "INVALID_IDEMPOTENCY_KEY" }); return;
+    }
     const body = req.body as Record<string, unknown>;
     const { reservation_id, request_type, priority, description, notes } = body;
     if (typeof reservation_id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(reservation_id)
@@ -92,14 +126,70 @@ export function registerSyncRoutes(
       || (priority !== undefined && (typeof priority !== "string" || !["low", "medium", "high", "urgent"].includes(priority)))) {
       res.status(400).json({ error: "INVALID_GUEST_REQUEST" }); return;
     }
-    const reservation = await prisma.reservations.findFirst({ where: { id: reservation_id, ...accountFilter(res.locals.sourceAccount as string) }, select: reservationSelect });
-    if (!reservation) { res.status(404).json({ error: "RESERVATION_NOT_FOUND" }); return; }
-    // Derive the links from booking truth; client-supplied room/property/assignment fields are never trusted.
-    const result = await createRequest(prisma as unknown as GuestRequestPrisma, {
-      reservation_id, request_type, priority, description, notes,
-      room_id: reservation.primary_room_id, property_id: reservation.property_id,
+    const sourceAccount = res.locals.sourceAccount as string;
+    if (parsedKey.key === null) {
+      const reservation = await prisma.reservations.findFirst({ where: { id: reservation_id, ...accountFilter(sourceAccount) }, select: reservationSelect });
+      if (!reservation) { res.status(404).json({ error: "RESERVATION_NOT_FOUND" }); return; }
+      // Derive the links from booking truth; client-supplied room/property/assignment fields are never trusted.
+      const result = await createRequest(prisma as unknown as GuestRequestPrisma, {
+        reservation_id, request_type, priority, description, notes,
+        room_id: reservation.primary_room_id, property_id: reservation.property_id,
+      });
+      res.status(result.status).json(result.body);
+      return;
+    }
+
+    const endpoint = "/api/sync/v1/guest-requests";
+    const idempotencyKey = parsedKey.key;
+    const hash = hashGuestRequest({
+      sourceAccount,
+      reservation_id,
+      request_type,
+      priority: priority ?? null,
+      description: description ?? null,
+      notes: notes ?? null,
     });
-    res.status(result.status).json(result.body);
+    const outcome = await prisma.$transaction(async tx => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`airbnb:${sourceAccount}`}, 0))`;
+      const existing = await tx.sync_runs.findFirst({
+        where: { source_account: sourceAccount, endpoint, idempotency_key: idempotencyKey },
+      });
+      if (existing) {
+        if (existing.request_hash !== hash || existing.response_summary === null || existing.response_summary === undefined) {
+          return { status: 409 as const, body: { error: "IDEMPOTENCY_KEY_REUSE_MISMATCH" } };
+        }
+        return { status: 200 as const, body: existing.response_summary };
+      }
+      const reservation = await tx.reservations.findFirst({
+        where: { id: reservation_id, ...accountFilter(sourceAccount) },
+        select: reservationSelect,
+      });
+      if (!reservation) {
+        return { status: 404 as const, body: { error: "RESERVATION_NOT_FOUND" } };
+      }
+      // Derive the links from booking truth; client-supplied room/property/assignment fields are never trusted.
+      const result = await createRequest(tx as unknown as GuestRequestPrisma, {
+        reservation_id, request_type, priority, description, notes,
+        room_id: reservation.primary_room_id, property_id: reservation.property_id,
+      });
+      if (result.status === 201) {
+        const responseSummary = JSON.parse(JSON.stringify(result.body)) as Prisma.InputJsonValue;
+        await tx.sync_runs.create({
+          data: {
+            source_type: "extension-json",
+            source_account: sourceAccount,
+            endpoint,
+            is_dry_run: false,
+            status: "completed",
+            idempotency_key: idempotencyKey,
+            request_hash: hash,
+            response_summary: responseSummary,
+          },
+        });
+      }
+      return { status: result.status, body: result.body };
+    });
+    res.status(outcome.status).json(outcome.body);
   }));
 
   // Terminate here: unknown sync paths must never fall through to existing unauthenticated APIs.

@@ -11,6 +11,18 @@ function toValidDate(value: string | null): Date | null {
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value.slice(0, 10) ? date : null;
 }
 
+const PROTECTED_OPERATIONAL_STATUSES = ["checked_in", "check_out_pending", "checked_out"] as const;
+const PROTECTED_OPERATIONAL_STATUS_SET = new Set<string>(PROTECTED_OPERATIONAL_STATUSES);
+
+function isRecordNotFoundError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === "P2025"
+  );
+}
+
 function sourceStatus(rawStatus: string): string {
   const status = rawStatus.toLowerCase();
   if (["currently hosting", "arriving today", "ongoing", "checked_in"].includes(status)) return "checked_in";
@@ -132,9 +144,9 @@ export async function processReservationSync(
         reservationId = existingRef.reservation_id;
         const observed = reservation.observedGuestCounts;
         // Source facts never overwrite operational status, room decisions, allocations or notes.
-        await tx.reservations.update({ where: { id: reservationId }, data: {
+        // Re-ingest cancellation may cancel pre-arrival bookings, but must not overwrite in-house/checked-out stays.
+        const baseUpdateData = {
           check_in_date: checkIn, check_out_date: checkOut, guest_name: reservation.guestName,
-          ...(normalizedStatus === "cancelled" ? { status: "cancelled" } : {}),
           ...(reservation.guestPhone ? { guest_phone: reservation.guestPhone } : {}),
           ...(observed.adult || observed.child || observed.infant ? {
             ...(observed.adult ? { adult_count: reservation.adultCount } : {}),
@@ -144,7 +156,23 @@ export async function processReservationSync(
               + (observed.child ? reservation.childCount : existingRef.reservation.child_count)
               + (observed.infant ? reservation.infantCount : existingRef.reservation.infant_count),
           } : {}),
-        } });
+        };
+        const shouldApplyCancel =
+          normalizedStatus === "cancelled" &&
+          !PROTECTED_OPERATIONAL_STATUS_SET.has(existingRef.reservation.status);
+        if (shouldApplyCancel) {
+          try {
+            await tx.reservations.update({
+              where: { id: reservationId, status: { notIn: [...PROTECTED_OPERATIONAL_STATUSES] } },
+              data: { ...baseUpdateData, status: "cancelled" },
+            });
+          } catch (error) {
+            if (!isRecordNotFoundError(error)) throw error;
+            await tx.reservations.update({ where: { id: reservationId }, data: baseUpdateData });
+          }
+        } else {
+          await tx.reservations.update({ where: { id: reservationId }, data: baseUpdateData });
+        }
         await tx.reservation_external_refs.update({ where: { id: existingRef.id }, data: {
           channel_listing_id: resolution.listingId, confirmation_code: reservation.confirmationCode,
           ...(reservation.providerReservationId ? { provider_reservation_id: reservation.providerReservationId } : {}),

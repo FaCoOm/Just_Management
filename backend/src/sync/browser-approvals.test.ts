@@ -136,3 +136,68 @@ it('atomically claims, protects tokens, and makes completion and rejection idemp
   expect((await send(contested, 'claim', a)).status).toBe(409);
   expect((await send(id, 'complete', winner, 'account', { 'X-Sync-Api-Key': 'malformed', 'Content-Type': 'application/json' })).status).toBe(401);
 });
+
+it('enforces account-wide 500-item and 512KB capacity on POST without deadlocking GET', async () => {
+  const existing = approvals.slice();
+  const savedMetadata = listing.source_metadata;
+  try {
+    approvals.splice(
+      0,
+      approvals.length,
+      ...Array.from({ length: 500 }, (_, i) => ({
+        id: String(i),
+        source_account: 'account',
+        listing_id: `9000${i % 10}`,
+        proposal: { id: String(i), sourceAccount: 'account', listingId: `9000${i % 10}`, section: 'title', profile: { titleSection: { mainTitle: 'Queued' } } },
+        status: i % 2 === 0 ? 'pending' : 'claimed',
+        claim_hash: null,
+      })),
+    );
+    const blockedCount = await fetch(base, { method: 'POST', headers, body: JSON.stringify({ ...proposal, listingId: '12345' }) });
+    expect(blockedCount.status).toBe(409);
+
+    const getAtLimit = await fetch(`${base}-v2?sourceAccount=account`, { headers });
+    expect(getAtLimit.status).toBe(200);
+    const getBody = await getAtLimit.json();
+    expect(getBody.requests).toHaveLength(500);
+
+    approvals.push({
+      id: 'extra-preexisting',
+      source_account: 'account',
+      listing_id: '99999',
+      proposal: { id: 'extra-preexisting', sourceAccount: 'account', listingId: '99999', section: 'title', profile: { titleSection: { mainTitle: 'Overflow' } } },
+      status: 'pending',
+      claim_hash: null,
+    });
+    const getWithOverflow = await fetch(`${base}-v2?sourceAccount=account`, { headers });
+    expect(getWithOverflow.status).toBe(200);
+    expect((await getWithOverflow.json()).requests).toHaveLength(500);
+
+    const bigText = 'x'.repeat(19000);
+    approvals.splice(
+      0,
+      approvals.length,
+      ...Array.from({ length: 27 }, (_, i) => ({
+        id: `big-${i}`,
+        source_account: 'account',
+        listing_id: `8000${i}`,
+        proposal: { id: `big-${i}`, sourceAccount: 'account', listingId: `8000${i}`, section: 'description', profile: { descriptions: { listingDescription: bigText } } },
+        status: 'pending',
+        claim_hash: null,
+      })),
+    );
+    const blockedBytes = await fetch(base, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ sourceAccount: 'account', listingId: '12345', section: 'description', profile: { descriptions: { listingDescription: bigText } } }),
+    });
+    expect(blockedBytes.status).toBe(409);
+    const getUnderByteLimit = await fetch(`${base}-v2?sourceAccount=account`, { headers });
+    expect(getUnderByteLimit.status).toBe(200);
+    const bytesPayload = await getUnderByteLimit.text();
+    expect(Buffer.byteLength(bytesPayload, 'utf8')).toBeLessThanOrEqual(512000);
+  } finally {
+    approvals.splice(0, approvals.length, ...existing);
+    listing.source_metadata = savedMetadata;
+  }
+});

@@ -3,6 +3,40 @@ import { type Prisma, type PrismaClient } from "@prisma/client";
 import { Router, type RequestHandler } from "express";
 import { requireIngestOperatorSession, requireSyncAccount, requireSyncScope } from "./auth";
 
+const MAX_PENDING_PER_LISTING = 100;
+const MAX_PENDING_PER_ACCOUNT = 500;
+const MAX_APPROVAL_RESPONSE_BYTES = 512000;
+
+function extractLegacyApprovals(listings: { source_metadata: Prisma.JsonValue }[]): unknown[] {
+  return listings.flatMap(({ source_metadata: metadata }) =>
+    metadata && typeof metadata === "object" && !Array.isArray(metadata) && Array.isArray(metadata.browserApprovalRequests)
+      ? metadata.browserApprovalRequests
+      : [],
+  );
+}
+
+function fitApprovalBatch<TRequest, TLegacy>(requests: TRequest[], legacy: TLegacy[]): { requests: TRequest[]; legacy: TLegacy[] } {
+  const boundedRequests: TRequest[] = [];
+  const boundedLegacy: TLegacy[] = [];
+  for (const item of requests) {
+    if (boundedRequests.length >= MAX_PENDING_PER_ACCOUNT) break;
+    boundedRequests.push(item);
+    if (Buffer.byteLength(JSON.stringify({ schemaVersion: 2, requests: boundedRequests, legacy: boundedLegacy }), "utf8") > MAX_APPROVAL_RESPONSE_BYTES) {
+      boundedRequests.pop();
+      break;
+    }
+  }
+  for (const item of legacy) {
+    if (boundedRequests.length + boundedLegacy.length >= MAX_PENDING_PER_ACCOUNT) break;
+    boundedLegacy.push(item);
+    if (Buffer.byteLength(JSON.stringify({ schemaVersion: 2, requests: boundedRequests, legacy: boundedLegacy }), "utf8") > MAX_APPROVAL_RESPONSE_BYTES) {
+      boundedLegacy.pop();
+      break;
+    }
+  }
+  return { requests: boundedRequests, legacy: boundedLegacy };
+}
+
 export function createOperatorBrowserApprovalRouter(prisma: PrismaClient) {
   const router = Router();
   registerBrowserApprovalRoutes(router, prisma, true);
@@ -17,12 +51,8 @@ export function registerBrowserApprovalRoutes(router: Router, prisma: PrismaClie
         where: { external_account: { account_key: res.locals.sourceAccount, channel: { slug: "airbnb" } } },
         select: { source_metadata: true }, orderBy: { id: "asc" },
       });
-      const requests = listings.flatMap(listing => {
-        const metadata = listing.source_metadata;
-        return metadata && typeof metadata === "object" && !Array.isArray(metadata) && Array.isArray(metadata.browserApprovalRequests)
-          ? metadata.browserApprovalRequests : [];
-      });
-      if (requests.length > 500 || Buffer.byteLength(JSON.stringify(requests), "utf8") > 512000) {
+      const requests = extractLegacyApprovals(listings);
+      if (requests.length > MAX_PENDING_PER_ACCOUNT || Buffer.byteLength(JSON.stringify(requests), "utf8") > MAX_APPROVAL_RESPONSE_BYTES) {
         res.status(409).json({ error: "BROWSER_APPROVAL_QUEUE_REQUIRES_REVIEW" }); return;
       }
       res.json({ schemaVersion: 1, requests });
@@ -35,14 +65,12 @@ export function registerBrowserApprovalRoutes(router: Router, prisma: PrismaClie
     try {
       const sourceAccount = res.locals.sourceAccount as string;
       const [rows, listings] = await Promise.all([
-        prisma.browser_approvals.findMany({ where: { source_account: sourceAccount, status: { in: ["pending", "claimed"] } }, orderBy: { created_at: "asc" }, take: 501 }),
-        prisma.channel_listings.findMany({ where: { external_account: { account_key: sourceAccount, channel: { slug: "airbnb" } } }, select: { source_metadata: true } }),
+        prisma.browser_approvals.findMany({ where: { source_account: sourceAccount, status: { in: ["pending", "claimed"] } }, orderBy: { created_at: "asc" }, take: MAX_PENDING_PER_ACCOUNT }),
+        prisma.channel_listings.findMany({ where: { external_account: { account_key: sourceAccount, channel: { slug: "airbnb" } } }, select: { source_metadata: true }, orderBy: { id: "asc" } }),
       ]);
-      const legacy = listings.flatMap(({ source_metadata: metadata }) => metadata && typeof metadata === "object" && !Array.isArray(metadata) && Array.isArray(metadata.browserApprovalRequests) ? metadata.browserApprovalRequests : []);
-      const requests = rows.map(row => ({ ...(row.proposal as object), state: row.status }));
-      if (requests.length + legacy.length > 500 || Buffer.byteLength(JSON.stringify([requests, legacy]), "utf8") > 512000) {
-        res.status(409).json({ error: "BROWSER_APPROVAL_QUEUE_REQUIRES_REVIEW" }); return;
-      }
+      const rawLegacy = extractLegacyApprovals(listings);
+      const rawRequests = rows.map(row => ({ ...(row.proposal as object), state: row.status }));
+      const { requests, legacy } = fitApprovalBatch(rawRequests, rawLegacy);
       res.json({ schemaVersion: 2, requests, legacy });
     } catch (error) { next(error); }
   });
@@ -112,8 +140,30 @@ export function registerBrowserApprovalRoutes(router: Router, prisma: PrismaClie
           select: { id: true, source_metadata: true },
         });
         if (!listing) return false;
-        const pending = await tx.browser_approvals.count({ where: { source_account: sourceAccount, listing_id: listingId, status: { in: ["pending", "claimed"] } } });
-        if (pending >= 100) return "full";
+        const [pending, accountRows, accountListings] = await Promise.all([
+          tx.browser_approvals.count({ where: { source_account: sourceAccount, listing_id: listingId, status: { in: ["pending", "claimed"] } } }),
+          tx.browser_approvals.findMany({
+            where: { source_account: sourceAccount, status: { in: ["pending", "claimed"] } },
+            orderBy: { created_at: "asc" },
+            take: MAX_PENDING_PER_ACCOUNT + 1,
+          }),
+          tx.channel_listings.findMany({
+            where: { external_account: { account_key: sourceAccount, channel: { slug: "airbnb" } } },
+            select: { source_metadata: true },
+          }),
+        ]);
+        if (pending >= MAX_PENDING_PER_LISTING) return "full";
+        const candidateRequests = [
+          ...accountRows.map(row => ({ ...(row.proposal as object), state: row.status })),
+          { ...request, state: "pending" },
+        ];
+        const legacy = extractLegacyApprovals(accountListings);
+        if (
+          candidateRequests.length + legacy.length > MAX_PENDING_PER_ACCOUNT ||
+          Buffer.byteLength(JSON.stringify({ schemaVersion: 2, requests: candidateRequests, legacy }), "utf8") > MAX_APPROVAL_RESPONSE_BYTES
+        ) {
+          return "full";
+        }
         await tx.browser_approvals.create({ data: { id: request.id, source_account: sourceAccount, listing_id: listingId, proposal: request as Prisma.InputJsonValue } });
         return true;
       });

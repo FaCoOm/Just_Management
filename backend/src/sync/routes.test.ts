@@ -13,6 +13,7 @@ const reservation = {
   status: "pending", check_in_date: new Date("2026-12-01"), check_out_date: new Date("2026-12-02"),
   guest_name: "Guest", guest_count: 1,
 };
+const syncRuns: Array<Record<string, unknown>> = [];
 const db = {
   channel_listings: { findMany: vi.fn().mockResolvedValue([]) },
   rooms: { findMany: vi.fn().mockResolvedValue([]) },
@@ -20,6 +21,17 @@ const db = {
   stay_experiences: { findMany: vi.fn().mockResolvedValue([]) },
   properties: { findUnique: vi.fn().mockResolvedValue({ id: "property" }) },
   guest_requests: { create: vi.fn().mockImplementation(async ({ data }) => ({ id: "request", ...data })) },
+  sync_runs: {
+    findFirst: vi.fn().mockImplementation(async ({ where }) =>
+      syncRuns.find(row => row.source_account === where.source_account && row.endpoint === where.endpoint && row.idempotency_key === where.idempotency_key) ?? null),
+    create: vi.fn().mockImplementation(async ({ data }) => {
+      const row = { id: `run-${syncRuns.length + 1}`, ...data };
+      syncRuns.push(row);
+      return row;
+    }),
+  },
+  $executeRaw: vi.fn().mockResolvedValue(1),
+  $transaction: vi.fn().mockImplementation(async (callback: (tx: typeof db) => Promise<unknown>) => callback(db)),
 };
 const config: SyncConfig = { origin, credentials: [{ key, scopes: ["ingest:listings", "operations:read", "guest-requests:write"], sourceAccounts: ["account-a"] }] };
 const app = express();
@@ -87,5 +99,78 @@ describe("sync boundary and operations", () => {
     } finally {
       if (original === undefined) delete process.env.ONE_SESSION_SECRET; else process.env.ONE_SESSION_SECRET = original;
     }
+  });
+
+  it("supports idempotent guest-request creation, replay, mismatch conflict, and validation", async () => {
+    syncRuns.length = 0;
+    db.guest_requests.create.mockClear();
+    db.sync_runs.create.mockClear();
+    db.$executeRaw.mockClear();
+
+    const baseHeaders = { "X-Sync-Api-Key": key, "Content-Type": "application/json" };
+    const payload = { sourceAccount: "account-a", reservation_id: reservation.id, request_type: "maintenance", description: "AC leak" };
+
+    // 1. First create with Idempotency-Key -> 201
+    const first = await fetch(`${base}/api/sync/v1/guest-requests`, {
+      method: "POST",
+      headers: { ...baseHeaders, "Idempotency-Key": "req-key-1" },
+      body: JSON.stringify(payload),
+    });
+    expect(first.status).toBe(201);
+    const firstBody = await first.json();
+    expect(firstBody).toMatchObject({ id: "request", reservation_id: reservation.id, request_type: "maintenance", description: "AC leak" });
+    expect(db.guest_requests.create).toHaveBeenCalledTimes(1);
+    expect(db.sync_runs.create).toHaveBeenCalledTimes(1);
+    expect(db.$executeRaw).toHaveBeenCalledTimes(1);
+    expect(syncRuns[0]).toMatchObject({
+      source_type: "extension-json",
+      source_account: "account-a",
+      endpoint: "/api/sync/v1/guest-requests",
+      is_dry_run: false,
+      status: "completed",
+      idempotency_key: "req-key-1",
+    });
+
+    // 2. Replay with same key & payload -> 200 with same body, no duplicate guest_requests.create
+    const replay = await fetch(`${base}/api/sync/v1/guest-requests`, {
+      method: "POST",
+      headers: { ...baseHeaders, "Idempotency-Key": "req-key-1" },
+      body: JSON.stringify(payload),
+    });
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual(firstBody);
+    expect(db.guest_requests.create).toHaveBeenCalledTimes(1);
+
+    // 3. Reuse same key with different payload -> 409
+    const mismatch = await fetch(`${base}/api/sync/v1/guest-requests`, {
+      method: "POST",
+      headers: { ...baseHeaders, "Idempotency-Key": "req-key-1" },
+      body: JSON.stringify({ ...payload, description: "Different issue" }),
+    });
+    expect(mismatch.status).toBe(409);
+    expect(await mismatch.json()).toEqual({ error: "IDEMPOTENCY_KEY_REUSE_MISMATCH" });
+    expect(db.guest_requests.create).toHaveBeenCalledTimes(1);
+
+    // 4. Malformed Idempotency-Key headers -> 400
+    for (const badKey of ["", "   ", "k".repeat(129), "key-\u00e9"]) {
+      const bad = await fetch(`${base}/api/sync/v1/guest-requests`, {
+        method: "POST",
+        headers: { ...baseHeaders, "Idempotency-Key": badKey },
+        body: JSON.stringify(payload),
+      });
+      expect(bad.status).toBe(400);
+      expect(await bad.json()).toEqual({ error: "INVALID_IDEMPOTENCY_KEY" });
+    }
+    expect(db.guest_requests.create).toHaveBeenCalledTimes(1);
+
+    // 5. Omitted Idempotency-Key header -> 201 backward-compatible
+    const omitted = await fetch(`${base}/api/sync/v1/guest-requests`, {
+      method: "POST",
+      headers: baseHeaders,
+      body: JSON.stringify(payload),
+    });
+    expect(omitted.status).toBe(201);
+    expect(db.guest_requests.create).toHaveBeenCalledTimes(2);
+    expect(db.sync_runs.create).toHaveBeenCalledTimes(1);
   });
 });
