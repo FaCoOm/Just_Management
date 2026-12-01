@@ -23,7 +23,7 @@ Before substantial work:
 ## Entry Points
 - Frontend: `frontend/src/main.tsx`, `frontend/src/router.tsx`, `frontend/src/hooks/use-dashboard-data.ts`, `frontend/src/lib/repositories/rest-repositories.ts`.
 - Dashboard composition: `frontend/src/components/dashboard/dashboard-page.tsx`; visual tokens: `frontend/src/index.css`.
-- Backend API: `backend/src/index.ts`; ingest routes: `backend/src/ingest/routes.ts`; One routes: `backend/src/routes/one.ts`.
+- Backend API: `backend/src/index.ts`; ingest routes: `backend/src/ingest/routes.ts`, `backend/src/ingest/extension-routes.ts`; sync & browser-approval bridge: `backend/src/sync/routes.ts`, `backend/src/sync/browser-approvals.ts`; One routes: `backend/src/routes/one.ts`.
 - Schema truth: `backend/prisma/schema.prisma`; deployable migrations: `backend/prisma/migrations/`.
 
 ## Boundaries
@@ -43,3 +43,8 @@ Before substantial work:
 - Do not trust README/old docs over current code, Prisma schema, or package scripts.
 - Do not hardcode secrets, DB URLs, API keys, passcodes, production origins, or raw tokens.
 - Do not read `.understand-anything/`, `resources/`, or `logs.txt`; local scratch only.
+
+## Cross-Repo Extension Sync (`../Just_Automate`)
+- Extension bridge handoff & remaining work queue live in `../Just_Automate/docs/management-sync-handoff.md` (with architecture spec in `../Just_Automate/docs/just-automate-just-management-sync-assessment.md`).
+- Develop sync changes on a dedicated feature branch (currently `foundation-management-sync-st_01a230fb` in both `Just_Management` and `Just_Automate`), committing checkpoints rather than leaving large uncommitted snapshots on `main` or creating duplicate paired external worktree folders.
+- Verify backend changes from `backend/` (`npm run typecheck`, `npm test`, and when a disposable local PostgreSQL `DATABASE_URL` is configured: `npm run db:validate`, `npm run db:verify:migration`, `npm run db:deploy`, `npm run verify-ingestion`) and frontend changes from `frontend/` (`npm run typecheck`, `npm run build`).
