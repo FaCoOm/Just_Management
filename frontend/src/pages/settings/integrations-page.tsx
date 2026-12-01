@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { proposeBrowserTitle } from "@/lib/repositories/rest-repositories";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -32,8 +33,9 @@ function StatusBadge({ state }: { state: string }) {
   return <Badge variant={variant}>{state}</Badge>;
 }
 
-function SummaryPanel({ summary }: { summary: IngestSummaryResponse | null }) {
+export function SummaryPanel({ summary }: { summary: IngestSummaryResponse | null }) {
   if (!summary) return null;
+  const errors = Array.isArray(summary.errors) ? summary.errors : [];
   return (
     <div className="rounded-xl border border-border bg-muted/30 p-4 text-sm">
       <div className="grid grid-cols-2 gap-3 md:grid-cols-6">
@@ -44,27 +46,124 @@ function SummaryPanel({ summary }: { summary: IngestSummaryResponse | null }) {
         <div><span className="text-muted-foreground">Dead letters</span><div className="font-semibold">{summary.deadLetters}</div></div>
         <div><span className="text-muted-foreground">Dry run</span><div className="font-semibold">{String(summary.dryRun)}</div></div>
       </div>
-      {summary.errors.length > 0 && (
-        <div className="mt-3 space-y-1 text-destructive">
-          {summary.errors.map((error, index) => <div key={index}>{error.code}: {error.message}</div>)}
-        </div>
+      {errors.length > 0 && (
+        <ul role="alert" aria-live="polite" className="mt-3 space-y-1 text-red-700 dark:text-red-400">
+          {errors.map((error, index) => (
+            <li key={`${error?.code ?? "ERR"}-${error?.field ?? ""}-${index}`}>
+              {error?.code ?? "ERROR"}: {error?.message ?? "Request failed"}
+            </li>
+          ))}
+        </ul>
       )}
     </div>
   );
 }
 
-async function submitForm(url: string, formData: FormData): Promise<IngestSummaryResponse> {
-  const response = await fetch(url, { method: "POST", body: formData });
-  return response.json() as Promise<IngestSummaryResponse>;
+function isIngestErrorItem(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  return typeof candidate.code === "string" && typeof candidate.message === "string";
 }
 
-async function runPipeline(payload: Record<string, unknown>): Promise<IngestSummaryResponse> {
-  const response = await fetch("/api/ingest/pipeline/run", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  return response.json() as Promise<IngestSummaryResponse>;
+export function isIngestSummaryResponse(body: unknown): body is IngestSummaryResponse {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  const candidate = body as Record<string, unknown>;
+  return (
+    typeof candidate.syncRunId === "string" &&
+    typeof candidate.dryRun === "boolean" &&
+    Array.isArray(candidate.errors) &&
+    candidate.errors.every(isIngestErrorItem) &&
+    typeof candidate.processed === "number" && Number.isFinite(candidate.processed) &&
+    typeof candidate.created === "number" && Number.isFinite(candidate.created) &&
+    typeof candidate.updated === "number" && Number.isFinite(candidate.updated) &&
+    typeof candidate.skipped === "number" && Number.isFinite(candidate.skipped) &&
+    typeof candidate.deadLetters === "number" && Number.isFinite(candidate.deadLetters)
+  );
+}
+
+function createNormalizedErrorSummary(code: string, message: string, dryRun: boolean): IngestSummaryResponse {
+  return {
+    syncRunId: "",
+    dryRun,
+    processed: 0,
+    created: 0,
+    updated: 0,
+    skipped: 0,
+    deadLetters: 0,
+    errors: [{ code, message }],
+  };
+}
+
+export async function parseIngestSummaryResponse(
+  response: Response,
+  fallbackDryRun = false,
+): Promise<IngestSummaryResponse> {
+  let body: unknown = null;
+  try {
+    body = await response.json();
+  } catch {
+    body = null;
+  }
+
+  if (isIngestSummaryResponse(body)) {
+    if (response.ok || body.errors.length > 0) {
+      return body;
+    }
+    return {
+      ...body,
+      errors: [
+        {
+          code: `HTTP_${response.status}`,
+          message: response.statusText || `Request failed with status ${response.status}`,
+        },
+      ],
+    };
+  }
+
+  const record =
+    body && typeof body === "object" && !Array.isArray(body)
+      ? (body as Record<string, unknown>)
+      : null;
+  const rawMessage =
+    typeof record?.error === "string" && record.error.trim().length > 0
+      ? record.error.trim()
+      : typeof record?.message === "string" && record.message.trim().length > 0
+        ? record.message.trim()
+        : response.statusText;
+  const errorMessage = rawMessage || `Request failed with status ${response.status}`;
+
+  return createNormalizedErrorSummary(`HTTP_${response.status}`, errorMessage, fallbackDryRun);
+}
+
+export async function submitForm(url: string, formData: FormData): Promise<IngestSummaryResponse> {
+  const dryRun = formData.get("dryRun") === "true";
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      body: formData,
+      credentials: "same-origin",
+    });
+    return parseIngestSummaryResponse(response, dryRun);
+  } catch (error) {
+    const message = error instanceof Error && error.message.trim() ? error.message.trim() : "Network request failed";
+    return createNormalizedErrorSummary("NETWORK_ERROR", message, dryRun);
+  }
+}
+
+export async function runPipeline(payload: Record<string, unknown>): Promise<IngestSummaryResponse> {
+  const dryRun = payload.dryRun === true || payload.dryRun === "true";
+  try {
+    const response = await fetch("/api/ingest/pipeline/run", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return parseIngestSummaryResponse(response, dryRun);
+  } catch (error) {
+    const message = error instanceof Error && error.message.trim() ? error.message.trim() : "Network request failed";
+    return createNormalizedErrorSummary("NETWORK_ERROR", message, dryRun);
+  }
 }
 
 function getDisconnectErrorMessage(error: unknown) {
@@ -124,6 +223,21 @@ export function IntegrationsPage() {
   const [runDryRun, setRunDryRun] = useState(true);
   const [connectionKey, setConnectionKey] = useState("");
   const [operatorPassword, setOperatorPassword] = useState("");
+  const [approvalAccount, setApprovalAccount] = useState("");
+  const [approvalListing, setApprovalListing] = useState("");
+  const [approvalTitle, setApprovalTitle] = useState("");
+  const [approvalStatus, setApprovalStatus] = useState("");
+  const [approvalBusy, setApprovalBusy] = useState(false);
+  const [uploadBusy, setUploadBusy] = useState(false);
+  const [runBusy, setRunBusy] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const onOperatorLogin = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -154,24 +268,36 @@ export function IntegrationsPage() {
 
   const onUpload = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (uploadBusy) return;
     const form = event.currentTarget;
     const formData = new FormData(form);
     formData.set("dryRun", String(uploadDryRun));
     formData.set("sourceAccount", uploadSourceAccount);
-    const summary = await submitForm(`/api/ingest/${uploadKind}`, formData);
-    setUploadSummary(summary);
+    setUploadBusy(true);
+    try {
+      const summary = await submitForm(`/api/ingest/${uploadKind}`, formData);
+      if (mountedRef.current) setUploadSummary(summary);
+    } finally {
+      if (mountedRef.current) setUploadBusy(false);
+    }
   };
 
   const onRun = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const summary = await runPipeline({
-      mode: runMode,
-      targetKind: runTargetKind,
-      sourceAccount: runSourceAccount,
-      dryRun: runDryRun,
-      connectionKey: connectionKey || undefined,
-    });
-    setRunSummary(summary);
+    if (runBusy) return;
+    setRunBusy(true);
+    try {
+      const summary = await runPipeline({
+        mode: runMode,
+        targetKind: runTargetKind,
+        sourceAccount: runSourceAccount,
+        dryRun: runDryRun,
+        connectionKey: connectionKey || undefined,
+      });
+      if (mountedRef.current) setRunSummary(summary);
+    } finally {
+      if (mountedRef.current) setRunBusy(false);
+    }
   };
 
   return (
@@ -184,6 +310,31 @@ export function IntegrationsPage() {
             Connect Google services through withone, inspect pipeline readiness, upload CSV files, and run ingestion sources from one operator surface.
           </p>
         </div>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>Propose Airbnb title change</CardTitle>
+            <CardDescription>Creates a pending request for Just Automate. An operator must fetch, review, and approve it in an authenticated Airbnb host tab. Use public listing text only.</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <form className="grid gap-3" onSubmit={async event => {
+              event.preventDefault();
+              if (!authenticated || approvalBusy) return;
+              setApprovalBusy(true);
+              try {
+                const result = await proposeBrowserTitle({ sourceAccount: approvalAccount.trim(), listingId: approvalListing.trim(), title: approvalTitle.trim() });
+                setApprovalStatus(`Request ${result.request.id} is pending in Just Automate. Airbnb has not been changed.`);
+              } catch { setApprovalStatus("Could not create request. Check the operator session, account, listing ID, and public title."); }
+              finally { setApprovalBusy(false); }
+            }}>
+              <Label>Source account<Input required value={approvalAccount} onChange={event => setApprovalAccount(event.target.value)} disabled={!authenticated || approvalBusy} /></Label>
+              <Label>Airbnb listing ID<Input required pattern="[0-9]{5,}" value={approvalListing} onChange={event => setApprovalListing(event.target.value)} disabled={!authenticated || approvalBusy} /></Label>
+              <Label>Proposed public title<Input required maxLength={50} value={approvalTitle} onChange={event => setApprovalTitle(event.target.value)} disabled={!authenticated || approvalBusy} /></Label>
+              <Button type="submit" disabled={!authenticated || approvalBusy}>{approvalBusy ? "Creating request..." : "Create pending approval"}</Button>
+              <p role="status">{approvalStatus || (authenticated ? "No request created yet." : "Sign in with Operator Access to create proposals.")}</p>
+            </form>
+          </CardContent>
+        </Card>
 
         <Card>
           <CardHeader>
@@ -304,7 +455,7 @@ export function IntegrationsPage() {
               )}
               <div className="space-y-2">
                 {disconnect.isError ? (
-                  <div className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm text-destructive">
+                  <div role="alert" aria-live="polite" className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm text-red-700 dark:text-red-400">
                     {getDisconnectErrorMessage(disconnect.error)}
                   </div>
                 ) : null}
@@ -356,8 +507,11 @@ export function IntegrationsPage() {
                   <Label>Source account<NativeSelect value={uploadSourceAccount} onChange={(e) => setUploadSourceAccount(e.target.value)}>{sourceAccounts.map((a) => <option key={a} value={a}>{a}</option>)}</NativeSelect></Label>
                 </div>
                 <Label>CSV/XLSX file<Input name="file" type="file" accept=".csv,.xlsx,.xls" required /></Label>
-                <div className="flex items-center gap-3"><Switch checked={uploadDryRun} onCheckedChange={setUploadDryRun} /><span className="text-sm">Dry run</span></div>
-                <Button type="submit">Upload</Button>
+                <div className="flex items-center gap-3">
+                  <Switch id="upload-dry-run" checked={uploadDryRun} onCheckedChange={setUploadDryRun} />
+                  <Label htmlFor="upload-dry-run" className="text-sm font-normal">Dry run</Label>
+                </div>
+                <Button type="submit" disabled={uploadBusy}>{uploadBusy ? "Uploading..." : "Upload"}</Button>
               </form>
               <div className="mt-4"><SummaryPanel summary={uploadSummary} /></div>
             </CardContent>
@@ -381,8 +535,11 @@ export function IntegrationsPage() {
                   Required for <code>email</code> and <code>google-sheets</code>. Leave blank for <code>folder-watch</code> and <code>built-in</code> runs.
                 </span>
               </Label>
-              <div className="flex items-end gap-3"><Switch checked={runDryRun} onCheckedChange={setRunDryRun} /><span className="pb-2 text-sm">Dry run</span></div>
-              <div className="md:col-span-5"><Button type="submit">Run Pipeline</Button></div>
+              <div className="flex items-end gap-3">
+                <Switch id="run-dry-run" checked={runDryRun} onCheckedChange={setRunDryRun} />
+                <Label htmlFor="run-dry-run" className="pb-2 text-sm font-normal">Dry run</Label>
+              </div>
+              <div className="md:col-span-5"><Button type="submit" disabled={runBusy}>{runBusy ? "Running..." : "Run Pipeline"}</Button></div>
             </form>
             <p className="mt-3 text-xs text-muted-foreground">
               {modeNeedsConnectionKey

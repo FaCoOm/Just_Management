@@ -22,7 +22,7 @@ export interface ListingResolutionResult {
   listingId: string;
   propertyId: string;
   roomId: string;
-  method: "alias" | "exact" | "fuzzy";
+  method: "provider-id" | "alias" | "exact" | "fuzzy";
 }
 
 export interface ListingResolutionError {
@@ -36,11 +36,15 @@ export interface ListingResolutionTx {
       where: {
         external_account_id: string;
         alias_value: string;
+        status?: string;
+        archived_at?: null;
       };
       include: {
         channel_listing: {
           include: {
             listing_room_mappings: {
+              where?: { status: string; archived_at: null };
+              orderBy?: { sort_order: "asc" };
               include: {
                 room: true;
               };
@@ -70,9 +74,12 @@ export interface ListingResolutionTx {
       where: {
         external_account_id: string;
         title?: string;
+        provider_listing_id?: string;
       };
       include: {
         listing_room_mappings: {
+          where?: { status: string; archived_at: null };
+          orderBy?: { sort_order: "asc" };
           include: {
             room: true;
           };
@@ -94,17 +101,29 @@ export function normalizeListingTitle(title: string | null | undefined): string 
     .trim();
 }
 
-function toResolutionResult(listing: ChannelListingRecord, method: ListingResolutionResult["method"]): ListingResolutionResult | null {
+function toResolutionResult(listing: ChannelListingRecord, method: ListingResolutionResult["method"]): { resolution: ListingResolutionResult | null; error: ListingResolutionError | null } {
+  if (listing.listing_room_mappings.length > 1) {
+    return {
+      resolution: null,
+      error: {
+        code: "AMBIGUOUS_LISTING_MATCH",
+        reason: `Listing ${listing.id} maps to multiple active rooms; reservation allocation requires review.`,
+      },
+    };
+  }
   const mapping = listing.listing_room_mappings[0];
   if (!mapping) {
-    return null;
+    return { resolution: null, error: null };
   }
 
   return {
-    listingId: listing.id,
-    propertyId: mapping.room.property_id,
-    roomId: mapping.room_id,
-    method,
+    resolution: {
+      listingId: listing.id,
+      propertyId: mapping.room.property_id,
+      roomId: mapping.room_id,
+      method,
+    },
+    error: null,
   };
 }
 
@@ -117,15 +136,38 @@ export async function resolveReservationListing(
   tx: ListingResolutionTx,
   externalAccountId: string,
   listingTitle: string,
+  providerListingId?: string | null,
+  createAlias = true,
 ): Promise<{ resolution: ListingResolutionResult | null; error: ListingResolutionError | null }> {
+  const include = { listing_room_mappings: {
+    where: { status: "active", archived_at: null },
+    orderBy: { sort_order: "asc" as const },
+    include: { room: true as const },
+  } };
+  if (providerListingId) {
+    const listings = await tx.channel_listings.findMany({
+      where: { external_account_id: externalAccountId, provider_listing_id: providerListingId },
+      include,
+    });
+    if (listings.length > 1) {
+      return { resolution: null, error: { code: "AMBIGUOUS_LISTING_MATCH", reason: "Multiple provider listing identifier matches." } };
+    }
+    if (listings.length === 1) {
+      return toResolutionResult(listings[0], "provider-id");
+    }
+    return { resolution: null, error: { code: "UNRESOLVED_LISTING", reason: "Provider listing identifier was not found in the source account." } };
+  }
+  if (!listingTitle.trim()) return { resolution: null, error: null };
   const aliases = await tx.channel_listing_aliases.findMany({
     where: {
       external_account_id: externalAccountId,
       alias_value: listingTitle,
+      status: "active",
+      archived_at: null,
     },
     include: {
       channel_listing: {
-        include: { listing_room_mappings: { include: { room: true } } },
+        include,
       },
     },
   });
@@ -142,8 +184,8 @@ export async function resolveReservationListing(
 
   if (aliases.length === 1) {
     const aliasResolution = toResolutionResult(aliases[0].channel_listing, "alias");
-    if (aliasResolution) {
-      return { resolution: aliasResolution, error: null };
+    if (aliasResolution.resolution || aliasResolution.error) {
+      return aliasResolution;
     }
   }
 
@@ -152,7 +194,7 @@ export async function resolveReservationListing(
       external_account_id: externalAccountId,
       title: listingTitle,
     },
-    include: { listing_room_mappings: { include: { room: true } } },
+    include,
   });
 
   if (exactListings.length > 1) {
@@ -167,15 +209,15 @@ export async function resolveReservationListing(
 
   if (exactListings.length === 1) {
     const exactResolution = toResolutionResult(exactListings[0], "exact");
-    if (exactResolution) {
-      return { resolution: exactResolution, error: null };
+    if (exactResolution.resolution || exactResolution.error) {
+      return exactResolution;
     }
   }
 
   const normalizedTitle = normalizeListingTitle(listingTitle);
   const accountListings = await tx.channel_listings.findMany({
     where: { external_account_id: externalAccountId },
-    include: { listing_room_mappings: { include: { room: true } } },
+    include,
   });
   const listingsByNormalizedTitle = new Map<string, ChannelListingRecord[]>();
 
@@ -202,12 +244,13 @@ export async function resolveReservationListing(
     };
   }
 
-  const fuzzyResolution = toResolutionResult(fuzzyMatches[0], "fuzzy");
+  const result = toResolutionResult(fuzzyMatches[0], "fuzzy");
+  const fuzzyResolution = result.resolution;
   if (!fuzzyResolution) {
-    return { resolution: null, error: null };
+    return result;
   }
 
-  await tx.channel_listing_aliases.upsert({
+  if (createAlias) await tx.channel_listing_aliases.upsert({
     where: {
       channel_listing_id_alias_value: {
         channel_listing_id: fuzzyResolution.listingId,
@@ -223,5 +266,5 @@ export async function resolveReservationListing(
     },
   });
 
-  return { resolution: fuzzyResolution, error: null };
+  return result;
 }

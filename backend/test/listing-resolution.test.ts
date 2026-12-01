@@ -165,3 +165,25 @@ describe("resolveReservationListing fuzzy fallback", () => {
     assert.strictEqual(upserts.length, 0);
   });
 });
+
+describe("resolveReservationListing composite mappings", () => {
+  for (const method of ["provider-id", "alias", "exact", "fuzzy"] as const) {
+    it(`rejects multiple active rooms matched by ${method}`, async () => {
+      const listing = createListing("composite", "Composite rooms");
+      listing.listing_room_mappings.push({ room_id: "room-2", room: { property_id: "prop-1" } });
+      const { tx, upserts } = createMockTx({
+        aliases: method === "alias" ? [{ channel_listing_id: listing.id, channel_listing: listing }] : [],
+        exactListings: method === "exact" ? [listing] : [],
+        allListings: [listing],
+      });
+      const result = await resolveReservationListing(tx, "acct-1", "MUJO - Composite rooms", method === "provider-id" ? "123" : undefined);
+
+      assert.strictEqual(result.resolution, null);
+      assert.deepStrictEqual(result.error, {
+        code: "AMBIGUOUS_LISTING_MATCH",
+        reason: "Listing composite maps to multiple active rooms; reservation allocation requires review.",
+      });
+      assert.strictEqual(upserts.length, 0);
+    });
+  }
+});

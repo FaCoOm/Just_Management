@@ -12,8 +12,11 @@ import {
 } from "./pipeline";
 import { handleGoogleSheetsIngest } from "./google-sheets-route";
 import { handlePipelineRun } from "./pipeline-run-route";
+import { jsonIngestHandler } from "./extension-routes";
 
 type RequestBody = Record<string, unknown>;
+
+export { registerExtensionIngestRoutes } from "./extension-routes";
 
 
 const upload = multer({
@@ -133,15 +136,6 @@ function validateIngestRequest(req: Request, kind: IngestKind): IngestValidation
   ];
 }
 
-function sendIngestContractResponse(req: Request, res: Response, kind: IngestKind): void {
-  const body = isObject(req.body) ? req.body : {};
-  const dryRun = body.dryRun === true || body.dryRun === "true";
-  const errors = validateIngestRequest(req, kind);
-  const summary = createEmptyIngestSummary(kind, dryRun, errors);
-
-  res.status(errors.length > 0 ? 400 : 200).json(summary);
-}
-
 function sendMalformedMultipartError(res: Response, error: unknown): void {
   const message = error instanceof Error ? error.message : "Multipart payload could not be parsed.";
   const summary = createEmptyIngestSummary("listings", false, [
@@ -178,7 +172,8 @@ export function registerIngestRoutes(app: Express): void {
 
 	app.post("/api/ingest/pipeline/run", handlePipelineRun);
 
-  app.post("/api/ingest/listings", parseOptionalMultipart, async (req, res) => {
+  app.post("/api/ingest/listings", parseOptionalMultipart, async (req, res, next) => {
+    if (!req.file) { await jsonIngestHandler("listings", false)(req, res, next); return; }
     const body = isObject(req.body) ? req.body : {};
     const dryRun = body.dryRun === true || body.dryRun === "true";
     const sourceAccount = getString(body, "sourceAccount") || "";
@@ -199,16 +194,15 @@ export function registerIngestRoutes(app: Express): void {
           { code: "MALFORMED_FILE", message: err instanceof Error ? err.message : "Internal error" }
         ]));
       }
-    } else {
-       sendIngestContractResponse(req, res, "listings");
     }
   });
 
-  app.post("/api/ingest/reservations", parseOptionalMultipart, async (req, res) => {
+  app.post("/api/ingest/reservations", parseOptionalMultipart, async (req, res, next) => {
+    if (!req.file) { await jsonIngestHandler("reservations", false)(req, res, next); return; }
     const body = isObject(req.body) ? req.body : {};
     const dryRun = body.dryRun === true || body.dryRun === "true";
     const sourceAccount = getString(body, "sourceAccount") || "";
-    const replaceMode = body.replaceMode !== false && body.replaceMode !== "false";
+    const replaceMode = body.replaceMode === true || body.replaceMode === "true";
 
     const errors = validateIngestRequest(req, "reservations");
     if (errors.length > 0) {
@@ -249,8 +243,6 @@ export function registerIngestRoutes(app: Express): void {
           { code: "MALFORMED_FILE", message: err instanceof Error ? err.message : "Internal error" }
         ]));
       }
-    } else {
-       sendIngestContractResponse(req, res, "reservations");
     }
   });
 

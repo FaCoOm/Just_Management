@@ -1,5 +1,6 @@
 import fs from "fs";
 import path from "path";
+import { createHmac, randomBytes } from "node:crypto";
 import { spawn } from "child_process";
 import { createRequire } from "module";
 import { PrismaClient } from "@prisma/client";
@@ -10,6 +11,23 @@ const API_URL = `http://127.0.0.1:${PORT}/api/ingest`;
 const TSX_CLI = createRequire(import.meta.url).resolve("tsx/cli");
 const ALLOW_DB_WRITES = process.env.VERIFY_ALLOW_DB_WRITES === "true";
 const GOOGLE_SHEETS_VERIFY_ID = process.env.GOOGLE_SHEETS_SPREADSHEET_ID;
+const VERIFY_SESSION_SECRET =
+  process.env.ONE_SESSION_SECRET?.trim() || `verify-ingest-${randomBytes(32).toString("hex")}`;
+const VERIFY_ORIGIN = "http://127.0.0.1:5173";
+
+function createOperatorSessionCookie(secret: string, ttlMs = 15 * 60 * 1000): string {
+  const expiresAt = String(Date.now() + ttlMs);
+  const signature = createHmac("sha256", secret).update(expiresAt).digest("base64url");
+  return `one_operator_session=${expiresAt}.${signature}`;
+}
+
+function getIngestAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    Origin: VERIFY_ORIGIN,
+    Cookie: createOperatorSessionCookie(VERIFY_SESSION_SECRET),
+    ...extra,
+  };
+}
 function isLivePlaceholder(value: string): boolean {
   if (value.length === 0) return true;
   return [
@@ -57,6 +75,7 @@ async function runTest(name: string, endpoint: string, filePath: string, dryRun:
 
   const response = await fetch(`${API_URL}/${endpoint}`, {
     method: "POST",
+    headers: getIngestAuthHeaders(),
     body: formData,
   });
 
@@ -115,6 +134,7 @@ async function main() {
     env: {
       ...process.env,
       PORT: String(PORT),
+      ONE_SESSION_SECRET: VERIFY_SESSION_SECRET,
       M_MANAGEMENT_LISTINGS_CREATE_INVENTORY: "true",
       INGEST_SHEETS_PROVIDER: "withone",
     },
@@ -200,7 +220,7 @@ async function main() {
     console.log(`\n--- Running Test: Google Sheets WithOne Validation ---`);
     const sheetsWithoutKeyRes = await fetch(`${API_URL}/google-sheets`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: getIngestAuthHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({
         dryRun: true,
         sourceAccount: "airbnb-main",
@@ -229,7 +249,7 @@ async function main() {
       console.log(`\n--- Running Test: Google Sheets WithOne Live Dry Run ---`);
       const liveSheetsRes = await fetch(`${API_URL}/google-sheets`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getIngestAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           dryRun: true,
           sourceAccount: "airbnb-main",
@@ -258,7 +278,9 @@ async function main() {
 
     // 8. Pipeline scaffold status should be available without exposing secrets
     console.log(`\n--- Running Test: Pipeline Status ---`);
-    const pipelineStatusRes = await fetch(`${API_URL}/pipeline/status`);
+    const pipelineStatusRes = await fetch(`${API_URL}/pipeline/status`, {
+      headers: getIngestAuthHeaders(),
+    });
     const pipelineStatusJson = await pipelineStatusRes.json();
     console.log("Pipeline Status:", pipelineStatusRes.status);
     console.log("Response:", JSON.stringify(pipelineStatusJson, null, 2));
@@ -280,7 +302,7 @@ async function main() {
     console.log(`\n--- Running Test: Pipeline Built-In Dry Run ---`);
     const pipelineRunRes = await fetch(`${API_URL}/pipeline/run`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: getIngestAuthHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ dryRun: true, mode: "built-in", targetKind: "listings" }),
     });
     const pipelineRunJson = await pipelineRunRes.json();

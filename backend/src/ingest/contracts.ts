@@ -15,6 +15,7 @@ export const ingestErrorCodes = [
   "CONFIG_AUTH_FAILURE",
   "SYNC_NOT_IMPLEMENTED",
   "REPLACE_BLOCKED_BY_TAX_EXPORT",
+  "IDEMPOTENCY_CONFLICT",
 ] as const;
 export type IngestErrorCode = (typeof ingestErrorCodes)[number];
 
@@ -44,10 +45,15 @@ export interface IngestSummaryResponse {
   skipped: number;
   deadLetters: number;
   errors: IngestValidationError[];
+  recordOutcomes?: { index: number; status: "created" | "updated" | "skipped" | "deadLetter" }[];
 }
 
 export interface BaseIngestJsonRequest {
-  dryRun: true;
+  dryRun: boolean;
+  schemaVersion?: 1;
+  channel?: "airbnb";
+  idempotencyKey?: string;
+  syncBatchId?: string;
   sourceType?: Extract<IngestSourceType, "json" | "multipart">;
   sourceAccount: SourceAccount;
   fileName?: string;
@@ -63,7 +69,7 @@ export interface BaseIngestJsonRequest {
 }
 
 export interface BaseIngestMultipartRequest {
-  dryRun: "true";
+  dryRun: "true" | "false";
   sourceType?: Extract<IngestSourceType, "multipart">;
   sourceAccount: SourceAccount;
   file: {

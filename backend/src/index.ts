@@ -14,7 +14,10 @@ import express, { type NextFunction, type Request, type RequestHandler, type Res
 import cors from "cors";
 import compression from "compression";
 import { Prisma } from "@prisma/client";
-import { registerIngestRoutes } from "./ingest/routes";
+import { registerIngestRoutes, registerExtensionIngestRoutes } from "./ingest/routes";
+import { registerSyncRoutes } from "./sync/routes";
+import { requireIngestOperatorSession } from "./sync/auth";
+import { createOperatorBrowserApprovalRouter } from "./sync/browser-approvals";
 import { startFolderWatcher } from "./ingest/watchers/folder";
 import { WithOneProviderConnector } from "./integrations/provider-connector";
 import { prisma } from "./lib/prisma";
@@ -32,6 +35,10 @@ import { createDiningEvent } from "./services/dining-event-service";
 import { createStaff } from "./services/staff-service";
 
 const app = express();
+
+// Keep the extension's CORS and machine credentials scoped to its dedicated API.
+// This router handles its own JSON body parsing and never falls through.
+app.use("/api/sync/v1", registerSyncRoutes(prisma, registerExtensionIngestRoutes));
 
 // Hostinger / managed Node.js hosting terminates TLS and forwards over HTTP.
 // Trust the first proxy hop so req.protocol / req.ip reflect the real client.
@@ -154,7 +161,16 @@ app.use((req, res, next) => {
   next();
 });
 
+app.use("/api/ingest", (req, res, next) => {
+  const origin = req.get("Origin");
+  if ((origin && !isAllowedOrigin(origin)) || (!origin && req.get("Sec-Fetch-Site") === "cross-site")) {
+    res.status(403).json({ error: "origin not allowed" });
+    return;
+  }
+  requireIngestOperatorSession(req, res, next);
+});
 registerIngestRoutes(app);
+app.use("/api/operator", createOperatorBrowserApprovalRouter(prisma));
 registerOneRoutes(app, prisma);
 registerTaxExportRoutes(app, prisma);
 registerTenantRoutes(app, prisma);
