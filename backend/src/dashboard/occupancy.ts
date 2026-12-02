@@ -73,9 +73,9 @@ export function deriveOccupancyMetrics({
     }
 
     for (const roomId of reservationRoomIds) {
-      totalOccupiedRoomIds.add(roomId);
       const propertyId = roomPropertyById.get(roomId);
       if (!propertyId) continue;
+      totalOccupiedRoomIds.add(roomId);
       occupiedByProperty.get(propertyId)?.add(roomId);
     }
   }
@@ -85,7 +85,7 @@ export function deriveOccupancyMetrics({
 
   for (const property of properties) {
     const propertyRoomCount = rooms.filter((room) => room.property_id === property.id).length;
-    const propertyTotalRooms = propertyRoomCount || property.total_rooms || 0;
+    const propertyTotalRooms = propertyRoomCount;
     const occupiedRoomIds = occupiedByProperty.get(property.id) ?? new Set<string>();
     const occupiedRooms = occupiedRoomIds.size;
     totalRooms += propertyTotalRooms;

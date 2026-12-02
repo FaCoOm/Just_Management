@@ -5,6 +5,9 @@ import { resolveReservationListing } from "../src/ingest/lib/listing-resolution"
 import { processListingSync } from "../src/ingest/services/listings";
 import { processReservationSync } from "../src/ingest/services/reservations";
 import { processJsonIngest, IdempotencyConflict, type JsonIngestInput } from "../src/ingest/services/json";
+import { lockDynamicTitleMutation, lockDynamicTitleRooms, syncDynamicTitlesForListing } from "../src/lib/dynamic-room-titles";
+
+vi.mock("../src/lib/dynamic-room-titles", () => ({ lockDynamicTitleMutation: vi.fn(), lockDynamicTitleRooms: vi.fn(), syncDynamicTitlesForListing: vi.fn() }));
 
 function database() {
   const mapping = { room_id: "room", room: { property_id: "property" } };
@@ -14,8 +17,8 @@ function database() {
     external_accounts: { upsert: vi.fn().mockResolvedValue({ id: "account" }), findUnique: vi.fn().mockResolvedValue({ id: "account" }) },
     channel_listings: { findMany: vi.fn().mockResolvedValue([listing]), update: vi.fn().mockResolvedValue(listing), create: vi.fn().mockResolvedValue(listing) },
     channel_listing_aliases: { findMany: vi.fn().mockResolvedValue([]), upsert: vi.fn() },
-    listing_room_mappings: { create: vi.fn() },
-    properties: { findUnique: vi.fn() }, rooms: { findFirst: vi.fn() },
+    listing_room_mappings: { create: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
+    properties: { findUnique: vi.fn(), findMany: vi.fn().mockResolvedValue([]) }, rooms: { findFirst: vi.fn(), findMany: vi.fn().mockResolvedValue([]), count: vi.fn().mockResolvedValue(0) },
     reservations: { update: vi.fn(), create: vi.fn().mockResolvedValue({ id: "booking" }) },
     reservation_room_allocations: { create: vi.fn() },
     reservation_external_refs: { findMany: vi.fn().mockResolvedValue([{ id: "ref", reservation_id: "booking", reservation: { adult_count: 2, child_count: 3, infant_count: 1 }, payload_metadata: { retained: true } }]), update: vi.fn(), create: vi.fn() },
@@ -31,6 +34,14 @@ function database() {
 const booking = { confirmationCode: "ABC123", providerListingId: "123", guestName: "Guest", checkInDate: "2026-12-01", checkOutDate: "2026-12-04", status: "Confirmed" };
 
 describe("incremental ingestion", () => {
+  it("does not acknowledge a prepared listing before the operator maps it", async () => {
+    const { db } = database();
+    db.channel_listings.findMany.mockResolvedValue([{ id: "listing", title: "Room", source_metadata: { pending_operator_mapping: true }, last_synced_at: null }]);
+    db.listing_room_mappings.findMany.mockResolvedValue([]);
+    const summary = await processListingSync(Buffer.from(JSON.stringify([{ id: "123", title: "Room" }])), "application/json", "account", false, "capture", { client: db as unknown as PrismaClient, syncRunId: "run" });
+    expect(summary).toMatchObject({ updated: 0, deadLetters: 1 });
+    expect(db.channel_listings.update).not.toHaveBeenCalled();
+  });
   it("returns stable outcomes for every extension record and replays them", async () => {
     const { db, client } = database();
     db.channel_listings.findMany.mockImplementation(async ({ where }) => where.provider_listing_id === "123" ? [{ id: "listing", title: "Room", provider_listing_id: "123", source_metadata: {} }] : []);
@@ -67,11 +78,75 @@ describe("incremental ingestion", () => {
 
   it("preserves management mappings and metadata while enriching an existing listing", async () => {
     const { db } = database();
+    vi.mocked(lockDynamicTitleMutation).mockClear();
+    vi.mocked(lockDynamicTitleRooms).mockClear();
+    vi.mocked(syncDynamicTitlesForListing).mockClear();
+    db.listing_room_mappings.findMany.mockResolvedValue([{ room_id: "room" }]);
     const summary = await processListingSync(Buffer.from(JSON.stringify([{ providerListingId: "123", title: "New title", publicUrl: "https://example.com/new" }])), "application/json", "account", false, "capture", { client: db as unknown as PrismaClient, syncRunId: "run" });
     expect(summary).toMatchObject({ updated: 1, created: 0, deadLetters: 0 });
     expect(db.channel_listings.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ title: "New title", source_metadata: expect.objectContaining({ retained: true }) }) }));
     expect(db.listing_room_mappings.create).not.toHaveBeenCalled();
     expect(db.properties.findUnique).not.toHaveBeenCalled();
+    expect(lockDynamicTitleRooms).toHaveBeenCalledWith(db, ["room"]);
+    expect(syncDynamicTitlesForListing).toHaveBeenCalledWith(db, "listing");
+    expect(vi.mocked(lockDynamicTitleMutation).mock.invocationCallOrder[0]).toBeLessThan(db.$executeRaw.mock.invocationCallOrder[0]);
+    expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.listing_room_mappings.findMany.mock.invocationCallOrder[0]);
+    expect(db.listing_room_mappings.findMany.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(lockDynamicTitleRooms).mock.invocationCallOrder[0]);
+    expect(vi.mocked(lockDynamicTitleRooms).mock.invocationCallOrder[0]).toBeLessThan(db.channel_listings.update.mock.invocationCallOrder[0]);
+    expect(db.channel_listings.update.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(syncDynamicTitlesForListing).mock.invocationCallOrder[0]);
+  });
+
+  it("takes the transaction-wide title lock once before a JSON listing batch", async () => {
+    const { db, client } = database();
+    vi.mocked(lockDynamicTitleMutation).mockClear();
+    const input: JsonIngestInput = { schemaVersion: 1, channel: "airbnb", sourceType: "json", sourceAccount: "account", replaceMode: false, dryRun: false,
+      records: [{ id: "123", title: "First" }, { id: "456", title: "Second" }] };
+    await processJsonIngest("listings", input, "key", client);
+    const locks = vi.mocked(lockDynamicTitleMutation).mock.invocationCallOrder;
+    expect(vi.mocked(lockDynamicTitleMutation).mock.calls).toEqual([[db]]);
+    expect(db.$executeRaw.mock.calls.map(call => call[1])).toEqual(["airbnb:account", "ota-mapping:listing", "ota-mapping:listing"]);
+    expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(locks[0]);
+    expect(locks[0]).toBeLessThan(db.$executeRaw.mock.invocationCallOrder[1]);
+    expect(locks[0]).toBeLessThan(db.$executeRaw.mock.invocationCallOrder[2]);
+  });
+
+  it.each([false, true])("resolves only active inventory and dead-letters archived or duplicate rooms (dryRun=%s)", async (dryRun) => {
+    const { db } = database();
+    db.channel_listings.findMany.mockResolvedValue([]);
+    db.properties.findMany.mockResolvedValue([{ id: "property", slug: "ll", rooms: [
+      { id: "new", room_number: "42", room_name: "Renamed" },
+      { id: "replacement", room_number: "Latte", room_name: "Latte" },
+      { id: "duplicate1", room_number: "X", room_name: "X" },
+      { id: "duplicate2", room_number: "X", room_name: "X" },
+    ] }]);
+    db.rooms.findMany.mockResolvedValue([{ id: "new" }, { id: "replacement" }]);
+    const records = [
+      { providerListingId: "1", title: "New", internalName: "LL - Renamed & Latte 1" },
+      { providerListingId: "2", title: "Archived", internalName: "LL - Mocha" },
+      { providerListingId: "3", title: "Duplicate", internalName: "LL - X" },
+    ];
+    const summary = await processListingSync(Buffer.from(JSON.stringify(records)), "application/json", "account", dryRun, "capture", { client: db as unknown as PrismaClient, syncRunId: "run" });
+    expect(summary).toMatchObject({ created: 1, deadLetters: 2 });
+    expect(db.properties.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ status: "active" }), select: expect.objectContaining({ rooms: expect.objectContaining({ where: { is_active: true, archived_at: null } }) }) }));
+    if (dryRun) {
+      expect(db.listing_room_mappings.create).not.toHaveBeenCalled();
+      expect(db.sync_dead_letters.create).not.toHaveBeenCalled();
+    } else {
+      expect(db.listing_room_mappings.create.mock.calls.map(([arg]) => arg.data.room_id)).toEqual(["new", "replacement"]);
+      expect(db.rooms.findMany.mock.invocationCallOrder[0]).toBeLessThan(db.listing_room_mappings.create.mock.invocationCallOrder[0]);
+      expect(db.sync_dead_letters.create.mock.calls.map(([arg]) => arg.data.failure_code)).toEqual(["ROOM_NOT_IN_SOT", "AMBIGUOUS_LISTING_MATCH"]);
+    }
+  });
+
+  it("dead-letters a room archived after inventory resolution and before mapping", async () => {
+    const { db } = database();
+    db.channel_listings.findMany.mockResolvedValue([]);
+    db.properties.findMany.mockResolvedValue([{ slug: "ll", rooms: [{ id: "room", room_number: "42", room_name: "42" }] }]);
+    const summary = await processListingSync(Buffer.from(JSON.stringify([{ providerListingId: "1", title: "Room", internalName: "LL - 42" }])), "application/json", "account", false, "capture", { client: db as unknown as PrismaClient, syncRunId: "run" });
+    expect(summary).toMatchObject({ created: 0, deadLetters: 1 });
+    expect(db.channel_listings.create).not.toHaveBeenCalled();
+    expect(db.listing_room_mappings.create).not.toHaveBeenCalled();
+    expect(db.sync_dead_letters.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ failure_code: "UNRESOLVED_LISTING" }) }));
   });
 
   it("updates only observed guest counts and preserves management decisions", async () => {
@@ -102,6 +177,12 @@ describe("incremental ingestion", () => {
       ],
     }]);
     const summary = await processReservationSync(Buffer.from(JSON.stringify([booking])), "application/json", "account", dryRun, "capture", { client: db as unknown as PrismaClient, syncRunId: "run" });
+    if (existing) {
+      expect(summary).toMatchObject({ processed: 1, created: 0, updated: 1, deadLetters: 0 });
+      expect(db.channel_listings.findMany).not.toHaveBeenCalled();
+      expect(db.reservation_room_allocations.create).not.toHaveBeenCalled();
+      return;
+    }
     expect(summary).toMatchObject({ processed: 1, created: 0, updated: 0, deadLetters: 1 });
     for (const table of [db.reservations, db.reservation_external_refs, db.reservation_room_allocations]) {
       expect(table.create).not.toHaveBeenCalled();

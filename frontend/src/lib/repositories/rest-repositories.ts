@@ -27,11 +27,79 @@ import type {
   TaxExportRepository,
 } from "./types";
 import type { ReservationCreateInput, RoomStatus } from "@/types/database";
+import type { InventoryAdapter, InventoryRoom, InventoryRoomType, RoomDependencyPreflight } from "@/components/rooms/inventory-adapter";
 
 type FetchFn = typeof fetch;
 
+export interface OtaMapping {
+  id: string; roomId: string; role: "full_occupancy" | "composite"; sortOrder: number; notes: string | null;
+  room: { id: string; propertyId: string; number: string; name: string; type: string; property: { id: string; name: string; slug: string }; dynamicTitleFromOta: boolean; primaryTitleListingId: string | null; displayTitleOverride: string | null };
+}
+export interface OtaAlias { id: string; value: string; type: string; status: "active" | "archived" }
+export interface OtaSuggestion { roomNumbers: string[]; propertySlug?: string; driftType?: string; errorCode?: string; error?: string }
+export interface OtaListing {
+  id: string; providerListingId: string; title: string | null; internalName: string | null; listingType: string | null; status: string;
+  publicUrl: string | null; hostEditorUrl: string | null; lastSyncedAt: string | null;
+  account: { id: string; key: string; name: string }; mappings: OtaMapping[]; aliases: OtaAlias[];
+  mappingVersion: string; suggestion: OtaSuggestion | null;
+}
+export class OtaMappingConflict extends Error {}
+
+async function otaRequest<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+  const response = await apiFetch(apiUrl(path), {
+    method, credentials: "include", ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+  });
+  if (response.status === 409) throw new OtaMappingConflict(path.startsWith("/api/sync-dead-letters/") ? "Resolution conflicts with the current listing or mapping. Reload and review it before retrying." : "This record changed elsewhere. Reload before saving.");
+  if (response.status === 404 && path.startsWith("/api/sync-dead-letters/")) throw new Error("This dead letter is no longer recoverable. Reload the sync run and review the source.");
+  if (!response.ok) throw new Error(`Request failed (${response.status}) for ${path}`);
+  return response.json() as Promise<T>;
+}
+
+export const otaMappingsRepository = {
+  getAll: () => otaRequest<{ listings: OtaListing[] }>("/api/otas/mappings"),
+  replace: (id: string, mappingVersion: string, mappings: { roomId: string; role: "full_occupancy" | "composite"; notes?: string }[]) =>
+    otaRequest<{ mappings: OtaMapping[]; mappingVersion: string }>(`/api/channel-listings/${encodeURIComponent(id)}/mappings`, "PUT", { mappingVersion, mappings }),
+  addAlias: (id: string, value: string) => otaRequest<unknown>(`/api/channel-listings/${encodeURIComponent(id)}/aliases`, "POST", { value }),
+  setAliasStatus: (id: string, aliasId: string, status: "active" | "archived") => otaRequest<unknown>(`/api/channel-listings/${encodeURIComponent(id)}/aliases/${encodeURIComponent(aliasId)}`, "PATCH", { status }),
+};
+
+export interface OtaProfileContent {
+  mainTitle: string | null; internalName: string | null; maxGuests: number | null;
+  descriptions: Record<string, string>; amenities: string[]; arrivalGuide: Record<string, string>;
+}
+export interface OtaProfile extends OtaProfileContent {
+  id: string; sourceAccount: string; channelListingId: string | null; providerListingId: string | null;
+  profileKey: string; scope: string; contentHash: string; sourceUpdatedAt: string | null; lastSyncedAt: string;
+}
+export interface OtaRevision { id: string; source: string; snapshot: OtaProfileContent; contentHash: string; createdBy: string | null; createdAt: string }
+export interface SyncRun { id: string; source_type: string; source_account: string; endpoint: string; is_dry_run: boolean; status: string; processed_count: number; created_count: number; updated_count: number; skipped_count: number; dead_letter_count: number; started_at: string; finished_at: string | null }
+export interface SyncDeadLetter { id: string; failure_code: string; source_row_number: number | null; created_at: string; resolved_at: string | null; resolution_sync_run_id: string | null; resolvable: boolean }
+export interface BrowserApproval { id: string; source_account: string; listing_id: string; status: string; created_at: string; proposal: { section?: string } }
+export const otaProfilesRepository = {
+  getAll: (offset = 0) => otaRequest<{ profiles: OtaProfile[]; nextOffset: number | null }>(`/api/otas/profiles?offset=${offset}`),
+  get: (id: string) => otaRequest<{ profile: OtaProfile }>(`/api/otas/profiles/${encodeURIComponent(id)}`),
+  revisions: (id: string, offset = 0) => otaRequest<{ revisions: OtaRevision[]; nextOffset: number | null }>(`/api/otas/profiles/${encodeURIComponent(id)}/revisions?offset=${offset}`),
+  save: (id: string, contentHash: string, content: OtaProfileContent) => otaRequest<{ profile: OtaProfile }>(`/api/otas/profiles/${encodeURIComponent(id)}`, "PUT", { contentHash, ...content }),
+};
+export const otaSyncRepository = {
+  runs: () => otaRequest<{ runs: SyncRun[] }>("/api/sync-runs"),
+  deadLetters: (id: string) => otaRequest<{ deadLetters: SyncDeadLetter[] }>(`/api/sync-runs/${encodeURIComponent(id)}/dead-letters`),
+  prepare: (id: string) => otaRequest<{ listingId: string }>(`/api/sync-dead-letters/${encodeURIComponent(id)}/prepare`, "POST"),
+  retry: (id: string, listingId: string) => otaRequest<{ syncRunId: string; updated: number }>(`/api/sync-dead-letters/${encodeURIComponent(id)}/retry`, "POST", { listingId }),
+  approvals: () => otaRequest<{ approvals: BrowserApproval[] }>("/api/operator/browser-approvals"),
+};
+
+export function proposeBrowserContent(input: {
+  sourceAccount: string;
+  listingId: string;
+  section: "guests" | "description" | "amenities" | "arrival-directions" | "arrival-house-manual" | "arrival-checkin-out";
+  profile: Record<string, unknown>;
+}): Promise<{ request: { id: string } }> {
+  return otaRequest('/api/operator/browser-approvals', 'POST', input);
+}
+
 export async function proposeBrowserTitle(input: { sourceAccount: string; listingId: string; title: string }): Promise<{ request: { id: string } }> {
-  return postJson('/api/operator/browser-approvals', {
+  return otaRequest('/api/operator/browser-approvals', 'POST', {
     sourceAccount: input.sourceAccount, listingId: input.listingId,
     section: 'title', profile: { titleSection: { mainTitle: input.title } },
   });
@@ -45,6 +113,36 @@ function apiUrl(path: string): string {
   const base = import.meta.env.VITE_TRACK_B_API_URL ?? "";
   return `${base}${path}`;
 }
+
+async function inventoryRequest<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+  const response = await apiFetch(apiUrl(`/api/inventory${path}`), {
+    method,
+    credentials: "include",
+    ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+  });
+  if (!response.ok) {
+    const payload: unknown = await response.json().catch(() => null);
+    const code = payload && typeof payload === "object" && "error" in payload && typeof payload.error === "string" ? payload.error : null;
+    throw new Error(code ? `Inventory request failed (${response.status}): ${code}` : `Inventory request failed (${response.status}).`);
+  }
+  if (response.status === 204) return undefined as T;
+  return response.json() as Promise<T>;
+}
+
+export const inventoryRepository: InventoryAdapter = {
+  bulkUpdateStatus: (roomIds, status) => inventoryRequest<{ updated: number }>("/rooms/bulk-status", "POST", { roomIds, status }),
+  listRooms: async () => (await inventoryRequest<{ rooms: InventoryRoom[] }>("/rooms")).rooms,
+  listRoomTypes: async () => (await inventoryRequest<{ roomTypes: InventoryRoomType[] }>("/room-types")).roomTypes,
+  createRoom: async (input) => (await inventoryRequest<{ room: InventoryRoom }>("/rooms", "POST", input)).room,
+  updateRoom: async (id, input) => (await inventoryRequest<{ room: InventoryRoom }>(`/rooms/${encodeURIComponent(id)}`, "PATCH", input)).room,
+  setPrimaryTitleListing: async (id, primaryTitleListingId) => (await inventoryRequest<{ room: InventoryRoom }>(`/rooms/${encodeURIComponent(id)}/primary-title-listing`, "PATCH", { primaryTitleListingId })).room,
+  preflightRoomRemoval: (id) => inventoryRequest<RoomDependencyPreflight>(`/rooms/${encodeURIComponent(id)}/removal-preflight`),
+  removeRoom: (id) => inventoryRequest<{ removal: "delete" | "archive" }>(`/rooms/${encodeURIComponent(id)}`, "DELETE"),
+  createRoomType: async (input) => (await inventoryRequest<{ roomType: InventoryRoomType }>("/room-types", "POST", input)).roomType,
+  updateRoomType: async (id, input) => (await inventoryRequest<{ roomType: InventoryRoomType }>(`/room-types/${encodeURIComponent(id)}`, "PATCH", input)).roomType,
+  archiveRoomType: (id) => inventoryRequest<void>(`/room-types/${encodeURIComponent(id)}`, "DELETE"),
+  reassignRoomType: async (id, targetTypeId) => { await inventoryRequest<{ reassigned: number }>(`/room-types/${encodeURIComponent(id)}/reassign`, "POST", { targetTypeId }); },
+};
 
 function withQuery(
   path: string,

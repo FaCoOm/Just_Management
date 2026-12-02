@@ -4,6 +4,7 @@ import { createEmptyIngestSummary, type IngestSummaryResponse } from "../contrac
 import { resolveReservationListing } from "../lib/listing-resolution";
 import type { SyncExecutionOptions } from "./sync-options";
 import { prisma } from "../../lib/prisma";
+import { lockActiveReservationRoom } from "../../services/reservation-room";
 
 function toValidDate(value: string | null): Date | null {
   if (!value || !/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?$/.test(value)) return null;
@@ -44,6 +45,10 @@ export async function processReservationSync(
   options: ReservationSyncOptions = {},
 ): Promise<IngestSummaryResponse> {
   const summary = createEmptyIngestSummary("reservations", isDryRun);
+  if (options.replaceMode) {
+    summary.errors.push({ code: "REPLACE_MODE_UNSUPPORTED", field: "replaceMode", message: "Reservation replacement is disabled because it cannot safely preserve historical bookings. Use incremental import." });
+    return summary;
+  }
   let rows: Record<string, unknown>[];
   try { rows = parseSourceFile(buffer, mimeType, sourceFile); }
   catch (error) {
@@ -71,16 +76,6 @@ export async function processReservationSync(
       update: { last_sync_started_at: new Date() },
       create: { channel_id: channel.id, account_key: sourceAccount, display_name: sourceAccount },
     })) : null;
-  if (!isDryRun && account && channel && options.replaceMode) {
-    const refs = await db.reservation_external_refs.findMany({ where: { channel_id: channel.id, external_account_id: account.id }, select: { reservation_id: true } });
-    const ids = [...new Set(refs.map(ref => ref.reservation_id))];
-    if (await db.tax_export_items.count({ where: { reservation_id: { in: ids } } })) {
-      summary.errors.push({ code: "REPLACE_BLOCKED_BY_TAX_EXPORT", field: "replaceMode", message: "Replace blocked by existing tax export items." });
-      await db.sync_runs.update({ where: { id: summary.syncRunId }, data: { status: "failed", finished_at: new Date() } });
-      return summary;
-    }
-    await db.reservations.deleteMany({ where: { id: { in: ids } } });
-  }
   if (options.sourceType === "extension-json") summary.recordOutcomes = [];
   for (const reservation of reservations) {
     const before = [summary.created, summary.updated, summary.skipped, summary.deadLetters];
@@ -110,10 +105,16 @@ export async function processReservationSync(
         reason = "Guest name and non-negative guest counts are required.";
         code = "MALFORMED_FILE";
       }
-      const match = !reason && account ? await resolveReservationListing(tx, account.id, reservation.listingTitle ?? "", reservation.providerListingId, !isDryRun) : null;
+      const refs = !reason && channel && account ? await tx.reservation_external_refs.findMany({ where: {
+        channel_id: channel.id, external_account_id: account.id,
+        OR: [{ confirmation_code: reservation.confirmationCode }, ...(reservation.providerReservationId ? [{ provider_reservation_id: reservation.providerReservationId }] : [])],
+      }, include: { reservation: true } }) : [];
+      if (refs.length > 1) { reason = "Provider identifiers refer to different external references."; code = "AMBIGUOUS_RESERVATION_REFERENCE"; }
+      const existingRef = refs[0];
+      const match = !reason && !existingRef && account ? await resolveReservationListing(tx, account.id, reservation.listingTitle ?? "", reservation.providerListingId, !isDryRun) : null;
       const resolution = match?.resolution;
-      if (!reason && !resolution) { reason = match?.error?.reason ?? "Could not resolve an active listing/room in the source account."; code = match?.error?.code ?? code; }
-      if (reason || !resolution || !channel || !account || !checkIn || !checkOut) {
+      if (!reason && !existingRef && !resolution) { reason = match?.error?.reason ?? "Could not resolve an active listing/room in the source account."; code = match?.error?.code ?? code; }
+      if (reason || (!existingRef && !resolution) || !channel || !account || !checkIn || !checkOut) {
         if (!isDryRun && importRow) {
           await tx.provider_reservation_import_rows.update({ where: { id: importRow.id }, data: { resolution_status: "unresolved", resolution_notes: reason } });
           await tx.sync_dead_letters.create({ data: { sync_run_id: summary.syncRunId, source_file: sourceFile,
@@ -123,20 +124,22 @@ export async function processReservationSync(
         summary.deadLetters++;
         return;
       }
-      const refs = await tx.reservation_external_refs.findMany({ where: {
-        channel_id: channel.id, external_account_id: account.id,
-        OR: [{ confirmation_code: reservation.confirmationCode }, ...(reservation.providerReservationId ? [{ provider_reservation_id: reservation.providerReservationId }] : [])],
-      }, include: { reservation: true } });
-      if (refs.length > 1) {
-        if (!isDryRun && importRow) {
-          await tx.provider_reservation_import_rows.update({ where: { id: importRow.id }, data: { resolution_status: "unresolved", resolution_notes: "Provider identifiers refer to different external references." } });
-          await tx.sync_dead_letters.create({ data: { sync_run_id: summary.syncRunId, source_row_number: reservation.sourceRowNumber,
-            failure_code: "AMBIGUOUS_RESERVATION_REFERENCE", failure_reason: "Provider identifiers refer to different external references.", normalized_payload: reservation.rawPayload as Prisma.InputJsonValue } });
+      if (!existingRef && resolution) {
+        const activeRoom = isDryRun
+          ? await tx.rooms.findFirst({ where: { id: resolution.roomId, property_id: resolution.propertyId, is_active: true }, select: { id: true } })
+          : await lockActiveReservationRoom(tx, resolution.roomId, resolution.propertyId);
+        if (!activeRoom) {
+          const reason = "The resolved room is no longer active for this property.";
+          if (!isDryRun && importRow) {
+            await tx.provider_reservation_import_rows.update({ where: { id: importRow.id }, data: { resolution_status: "unresolved", resolution_notes: reason } });
+            await tx.sync_dead_letters.create({ data: { sync_run_id: summary.syncRunId, source_file: sourceFile,
+              source_row_number: reservation.sourceRowNumber, failure_code: "UNRESOLVED_LISTING", failure_reason: reason,
+              normalized_payload: reservation.rawPayload as Prisma.InputJsonValue } });
+          }
+          summary.deadLetters++;
+          return;
         }
-        summary.deadLetters++;
-        return;
       }
-      const existingRef = refs[0];
       if (isDryRun) { if (existingRef) summary.updated++; else summary.created++; return; }
       const normalizedStatus = sourceStatus(reservation.rawStatus);
       let reservationId: string;
@@ -174,13 +177,14 @@ export async function processReservationSync(
           await tx.reservations.update({ where: { id: reservationId }, data: baseUpdateData });
         }
         await tx.reservation_external_refs.update({ where: { id: existingRef.id }, data: {
-          channel_listing_id: resolution.listingId, confirmation_code: reservation.confirmationCode,
+          confirmation_code: reservation.confirmationCode,
           ...(reservation.providerReservationId ? { provider_reservation_id: reservation.providerReservationId } : {}),
           raw_status: reservation.rawStatus, source_status: normalizedStatus, ...(bookedAt ? { booked_at: bookedAt } : {}),
           last_synced_at: new Date(), payload_metadata: { ...(existingRef.payload_metadata && typeof existingRef.payload_metadata === "object" && !Array.isArray(existingRef.payload_metadata) ? existingRef.payload_metadata : {}), latest_observation: reservation.rawPayload } as Prisma.InputJsonValue,
         } });
         summary.updated++;
       } else {
+        if (!resolution) throw new Error("Missing resolution for new reservation");
         const created = await tx.reservations.create({ data: {
           property_id: resolution.propertyId, primary_room_id: resolution.roomId, status: normalizedStatus,
           check_in_date: checkIn, check_out_date: checkOut, guest_name: reservation.guestName, guest_phone: reservation.guestPhone,
@@ -198,7 +202,7 @@ export async function processReservationSync(
         summary.created++;
       }
       if (importRow) await tx.provider_reservation_import_rows.update({ where: { id: importRow.id }, data: {
-        resolution_status: "resolved", resolution_method: resolution.method, resolved_channel_listing_id: resolution.listingId, reservation_id: reservationId,
+        resolution_status: "resolved", resolution_method: existingRef ? "existing-reference" : resolution!.method, resolved_channel_listing_id: existingRef ? existingRef.channel_listing_id : resolution!.listingId, reservation_id: reservationId,
       } });
     };
     if (options.client || isDryRun) await work(db);

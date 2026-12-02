@@ -25,6 +25,7 @@ type RoomRecord = {
   room_name: string;
   room_type: string;
   status: string;
+  is_active: boolean;
   floor: number;
   created_at: Date | string;
 };
@@ -62,17 +63,10 @@ type ReservationWhere = {
 };
 
 export type RoomStatusTransactionClient = {
-  rooms: {
-    update(args: { where: RoomWhere; data: { status: RoomStatus } }): Promise<RoomRecord>;
-  };
-  reservations: {
-    update(args: { where: { id: string }; data: { status: ReservationStatus } }): Promise<ReservationRecord>;
-  };
-};
-
-export type RoomStatusPrisma = {
+  $queryRaw: <T = unknown>(query: TemplateStringsArray, ...values: unknown[]) => Promise<T>;
   rooms: {
     findUnique(args: { where: RoomWhere }): Promise<RoomRecord | null>;
+    update(args: { where: RoomWhere; data: { status: RoomStatus } }): Promise<RoomRecord>;
   };
   reservations: {
     findFirst(args: {
@@ -80,7 +74,11 @@ export type RoomStatusPrisma = {
       include: { reservation_room_allocations: true };
       orderBy: { check_in_date: "desc" };
     }): Promise<ReservationRecord | null>;
+    update(args: { where: { id: string }; data: { status: ReservationStatus } }): Promise<ReservationRecord>;
   };
+};
+
+export type RoomStatusPrisma = {
   $transaction<T>(callback: (tx: RoomStatusTransactionClient) => Promise<T>): Promise<T>;
 };
 
@@ -124,69 +122,74 @@ export async function applyRoomStatusUpdate(
     return { status: 400, body: { error: "Invalid room status" } };
   }
 
-  const room = await prisma.rooms.findUnique({ where: { id: roomId } });
-  if (!room) {
-    return { status: 404, body: { error: "Room not found" } };
-  }
+  return prisma.$transaction(async (tx) => updateRoomStatus(tx, roomId, requestedStatus, todayKey));
+}
 
-  const today = toDateOnly(todayKey);
-  const activeReservation = await prisma.reservations.findFirst({
-    where: {
-      OR: [
-        { primary_room_id: roomId },
-        { reservation_room_allocations: { some: { room_id: roomId } } },
-      ],
-      status: { notIn: ["cancelled", "no_show"] },
-      check_in_date: { lte: today },
-      check_out_date: { gt: today },
-    },
-    include: { reservation_room_allocations: true },
-    orderBy: { check_in_date: "desc" },
-  });
+async function updateRoomStatus(tx: RoomStatusTransactionClient, roomId: string, requestedStatus: RoomStatus, todayKey: string): Promise<RoomStatusUpdateResult> {
+    await tx.$queryRaw`SELECT id FROM rooms WHERE id = ${roomId}::uuid FOR UPDATE`;
+    const room = await tx.rooms.findUnique({ where: { id: roomId } });
+    if (!room || !room.is_active) return { status: 404, body: { error: "Room not found" } };
 
-  if (requestedStatus === "Needs Attention") {
-    const updatedRoom = await prisma.$transaction((tx) =>
-      tx.rooms.update({ where: { id: roomId }, data: { status: requestedStatus } })
-    );
-    return { status: 200, body: { room: updatedRoom, reservation: null } };
-  }
+    const today = toDateOnly(todayKey);
+    const activeReservation = await tx.reservations.findFirst({
+      where: {
+        OR: [
+          { primary_room_id: roomId },
+          { reservation_room_allocations: { some: { room_id: roomId } } },
+        ],
+        status: { notIn: ["cancelled", "no_show"] },
+        check_in_date: { lte: today },
+        check_out_date: { gt: today },
+      },
+      include: { reservation_room_allocations: true },
+      orderBy: { check_in_date: "desc" },
+    });
 
-  if (requestedStatus === "Vacant" && room.status === "Needs Attention") {
-    const updatedRoom = await prisma.$transaction((tx) =>
-      tx.rooms.update({ where: { id: roomId }, data: { status: requestedStatus } })
-    );
-    return { status: 200, body: { room: updatedRoom, reservation: null } };
-  }
-
-  if (!activeReservation) {
-    if (requestedStatus === "Vacant") {
-      const updatedRoom = await prisma.$transaction((tx) =>
-        tx.rooms.update({ where: { id: roomId }, data: { status: requestedStatus } })
-      );
+    if (requestedStatus === "Needs Attention" || (requestedStatus === "Vacant" && room.status === "Needs Attention")) {
+      const updatedRoom = await tx.rooms.update({ where: { id: roomId }, data: { status: requestedStatus } });
       return { status: 200, body: { room: updatedRoom, reservation: null } };
     }
-    return { status: 409, body: { error: "No active reservation for room" } };
-  }
 
-  const nextReservationStatus =
-    requestedStatus === "Vacant"
-      ? "checked_out"
-      : reservationStatusFor(requestedStatus);
+    if (!activeReservation) {
+      if (requestedStatus === "Vacant") {
+        const updatedRoom = await tx.rooms.update({ where: { id: roomId }, data: { status: requestedStatus } });
+        return { status: 200, body: { room: updatedRoom, reservation: null } };
+      }
+      return { status: 409, body: { error: "No active reservation for room" } };
+    }
 
-  if (!nextReservationStatus) {
-    return { status: 400, body: { error: "Invalid room status" } };
-  }
+    const nextReservationStatus = requestedStatus === "Vacant" ? "checked_out" : reservationStatusFor(requestedStatus);
+    if (!nextReservationStatus) return { status: 400, body: { error: "Invalid room status" } };
 
-  const { updatedRoom, updatedReservation } = await prisma.$transaction(async (tx) => ({
-    updatedRoom: await tx.rooms.update({
+    const updatedRoom = await tx.rooms.update({
       where: { id: roomId },
       data: { status: requestedStatus },
-    }),
-    updatedReservation: await tx.reservations.update({
+    });
+    const updatedReservation = await tx.reservations.update({
       where: { id: activeReservation.id },
       data: { status: nextReservationStatus },
-    }),
-  }));
+    });
 
-  return { status: 200, body: { room: updatedRoom, reservation: updatedReservation } };
+    return { status: 200, body: { room: updatedRoom, reservation: updatedReservation } };
+}
+
+class BulkStatusError extends Error {
+  constructor(public result: RoomStatusUpdateResult) { super("Bulk room status conflict"); }
+}
+
+export async function applyBulkRoomStatusUpdate(prisma: RoomStatusPrisma, roomIds: string[], status: RoomStatus, todayKey: string) {
+  try {
+    await prisma.$transaction(async tx => {
+      // Lock in a stable order before updating any room to prevent competing batches deadlocking.
+      for (const id of roomIds) await tx.$queryRaw`SELECT id FROM rooms WHERE id = ${id}::uuid FOR UPDATE`;
+      for (const id of roomIds) {
+        const result = await updateRoomStatus(tx, id, status, todayKey);
+        if (result.status !== 200) throw new BulkStatusError(result);
+      }
+    });
+    return { status: 200, body: { updated: roomIds.length } };
+  } catch (error) {
+    if (error instanceof BulkStatusError) return error.result;
+    throw error;
+  }
 }

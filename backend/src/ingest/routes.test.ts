@@ -76,50 +76,21 @@ describe("POST /api/ingest/reservations multipart replaceMode", () => {
     );
   });
 
-  it("blocks replaceMode=true when combined with dryRun=true with HTTP 400", async () => {
+  it.each(["true", "false"])("rejects explicit replacement with HTTP 409 (dryRun=%s)", async (dryRun) => {
     const response = await fetch(`${baseUrl}/api/ingest/reservations`, {
       method: "POST",
       body: buildReservationsMultipartForm({
         sourceAccount: "airbnb-main",
-        dryRun: "true",
-        replaceMode: "true",
-      }),
-    });
-
-    expect(response.status).toBe(400);
-    const body = (await response.json()) as { errors: Array<{ field?: string; code: string }> };
-    expect(body.errors[0]?.field).toBe("replaceMode");
-    expect(processReservationSyncMock).not.toHaveBeenCalled();
-  });
-
-  it("returns HTTP 409 when replaceMode=true is blocked by REPLACE_BLOCKED_BY_TAX_EXPORT", async () => {
-    processReservationSyncMock.mockResolvedValue(
-      createEmptyIngestSummary("reservations", false, [
-        {
-          code: "REPLACE_BLOCKED_BY_TAX_EXPORT",
-          field: "replaceMode",
-          message: "Replace blocked by existing tax export items.",
-        },
-      ]),
-    );
-
-    const response = await fetch(`${baseUrl}/api/ingest/reservations`, {
-      method: "POST",
-      body: buildReservationsMultipartForm({
-        sourceAccount: "airbnb-main",
-        dryRun: "false",
+        dryRun,
         replaceMode: "true",
       }),
     });
 
     expect(response.status).toBe(409);
-    expect(processReservationSyncMock).toHaveBeenCalledWith(
-      expect.any(Buffer),
-      "text/csv",
-      "airbnb-main",
-      false,
-      "reservations.csv",
-      { replaceMode: true },
-    );
+    const body = (await response.json()) as { errors: Array<{ field?: string; code: string }> };
+    expect(body.errors[0]?.field).toBe("replaceMode");
+    expect(body.errors[0]?.code).toBe("REPLACE_MODE_UNSUPPORTED");
+    expect(processReservationSyncMock).not.toHaveBeenCalled();
   });
+
 });

@@ -23,6 +23,7 @@
     "db:verify:migration": "node scripts/verify-azure-migration.mjs",
     "classify:listings": "tsx scripts/classify-airbnb-listings.ts",
     "verify-ingestion": "tsx scripts/verify-ingestion.ts",
+    "verify-ingestion:disposable": "tsx scripts/verify-ingestion.ts --disposable",
     "verify:all": "npm run build && npm run verify-ingestion",
     "seed:rooms-sot": "tsx scripts/seed-rooms-sot.ts",
     "seed:rooms-sot:strict": "tsx scripts/seed-rooms-sot.ts --strict",

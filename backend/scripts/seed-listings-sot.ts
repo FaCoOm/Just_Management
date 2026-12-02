@@ -1,25 +1,20 @@
 /**
- * Listings Source-of-Truth wipe-and-reload seed.
- *
- * Wipes channel_listings (and all cascade/FK-dependent rows) then
- * re-inserts exactly the 59 rows defined by listings.csv, tagged with
- * owner + source_metadata per precedence Ruby > Manuka > listings.
+ * Incremental listings Source-of-Truth inventory seed.
  *
  * SAFETY:
  * - Default mode (--check) is read-only. Prints full plan, exits 0.
- * - --apply wipes then reloads. Refuses Azure without JM_LISTINGS_SOT_AZURE_OK=1.
+ * - --apply inserts missing listings only; existing records are never replaced.
+ * - Azure --apply requires JM_LISTINGS_SOT_AZURE_OK=1.
  * - --allow-cross-building permits cross-building room drift (admin only).
  *
  * Run:
  *   npm --prefix backend run seed:listings-sot                    # check
- *   npm --prefix backend run seed:listings-sot -- --apply         # local apply
- *   JM_LISTINGS_SOT_AZURE_OK=1 npm --prefix backend run seed:listings-sot -- --apply
  */
-
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
-import { PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
+import { lockDynamicTitleMutation, lockDynamicTitleRooms, syncDynamicTitlesForRooms } from "../src/lib/dynamic-room-titles";
 import {
   mergeCsvWithOwnership,
   normalizeListingInternalName,
@@ -49,18 +44,7 @@ interface ResolvedRow {
 interface CheckPlan {
   mergedRows: ListingsCsvRow[];
   resolved: ResolvedRow[];
-  externalAccountId: string;
   currentDbCount: number;
-}
-
-interface ApplyTotals {
-  refsCleared: number;
-  importRowsNulled: number;
-  listingsDeleted: number;
-  listingsInserted: number;
-  mappingsInserted: number;
-  unresolvedMappings: number;
-  errors: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -69,14 +53,20 @@ interface ApplyTotals {
 
 function parseOptions(argv: string[]): RunOptions {
   const apply = argv.includes("--apply");
+  if (apply && argv.includes("--check")) throw new Error("Choose either --check or --apply, not both.");
   const check = argv.includes("--check") || !apply;
   const allowCrossBuilding = argv.includes("--allow-cross-building");
   return { apply, check, allowCrossBuilding };
 }
 
-function isAzureDatabase(): boolean {
-  const url = process.env.DATABASE_URL ?? "";
+function isAzureDatabase(url = process.env.DATABASE_URL ?? ""): boolean {
   return url.includes("postgres.database.azure.com");
+}
+
+export function assertApplyAllowed(apply: boolean, databaseUrl: string, azureOptIn: string | undefined): void {
+  if (apply && isAzureDatabase(databaseUrl) && azureOptIn !== "1") {
+    throw new Error("Azure apply requires JM_LISTINGS_SOT_AZURE_OK=1.");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -86,6 +76,7 @@ function isAzureDatabase(): boolean {
 async function resolveRoomIds(
   csvRow: ListingsCsvRow,
   opts: RunOptions,
+  db: Prisma.TransactionClient = prisma,
 ): Promise<{ roomIds: string[]; roomNames: string[] } | { error: string }> {
   const resolved = normalizeListingInternalName(csvRow.internalName, {
     allowCrossBuilding: opts.allowCrossBuilding,
@@ -93,23 +84,26 @@ async function resolveRoomIds(
   if (resolved.errorCode || !resolved.propertySlug || resolved.roomNumbers.length === 0) {
     return { error: resolved.error ?? resolved.errorCode ?? "UNKNOWN_RESOLUTION_ERROR" };
   }
-  const property = await prisma.properties.findUnique({
+  const property = await db.properties.findUnique({
     where: { slug: resolved.propertySlug },
-    select: { id: true },
+    select: { id: true, status: true },
   });
   if (!property) {
     return { error: `Property not found in DB: ${resolved.propertySlug}` };
   }
+  if (property.status !== "active") {
+    return { error: `Property is not active: ${resolved.propertySlug}` };
+  }
   const roomIds: string[] = [];
   for (const roomName of resolved.roomNumbers) {
-    const room = await prisma.rooms.findFirst({
-      where: { property_id: property.id, room_number: roomName },
+    const rooms = await db.rooms.findMany({
+      where: { property_id: property.id, room_number: roomName, is_active: true, archived_at: null },
       select: { id: true },
     });
-    if (!room) {
-      return { error: `Room not found: ${resolved.propertySlug}/${roomName}` };
+    if (rooms.length !== 1) {
+      return { error: `Expected one active room: ${resolved.propertySlug}/${roomName}; found ${rooms.length}` };
     }
-    roomIds.push(room.id);
+    roomIds.push(rooms[0].id);
   }
   return { roomIds, roomNames: resolved.roomNumbers };
 }
@@ -135,8 +129,7 @@ async function buildCheckPlan(opts: RunOptions): Promise<CheckPlan> {
     select: { id: true, account_key: true },
   });
   if (!account) {
-    console.error("No airbnb external_account found. Run listings ingest first.");
-    process.exit(1);
+    throw new Error("No airbnb external_account found. Run listings ingest first.");
   }
 
   const currentDbCount = await prisma.channel_listings.count();
@@ -151,7 +144,7 @@ async function buildCheckPlan(opts: RunOptions): Promise<CheckPlan> {
     }
   }
 
-  return { mergedRows, resolved, externalAccountId: account.id, currentDbCount };
+  return { mergedRows, resolved, currentDbCount };
 }
 
 // ---------------------------------------------------------------------------
@@ -171,23 +164,20 @@ function printCheckPlan(plan: CheckPlan): void {
   console.log(`  owner=listings:    ${ownerCounts.listings}`);
 
   console.log("\n=== DB current state ===");
-  console.log(`  channel_listings:  ${plan.currentDbCount} rows (will be wiped in --apply)`);
+  console.log(`  channel_listings:  ${plan.currentDbCount} rows`);
 
-  console.log("\n=== Apply plan ===");
-  console.log(`  NULL  provider_reservation_import_rows.resolved_channel_listing_id`);
-  console.log(`  DELETE reservation_external_refs:  all rows`);
-  console.log(`  DELETE channel_listings:           ${plan.currentDbCount} rows (cascades aliases+mappings)`);
-  console.log(`  INSERT channel_listings:           ${plan.mergedRows.length} rows`);
-  console.log(`  INSERT listing_room_mappings:      ${totalMappings} rows`);
+  console.log("\n=== Incremental seed candidates ===");
+  console.log(`  CSV rows: ${plan.mergedRows.length}; resolved room references: ${totalMappings}`);
+  console.log("  Existing listings and their mappings, selections, and references are preserved.");
 
   if (unresolved.length > 0) {
     console.log(`\n--- Unresolved room mappings (${unresolved.length}) ---`);
     for (const r of unresolved) {
-      console.log(`  SKIP  provider=${r.csvRow.providerListingId}  name="${r.csvRow.internalName}"  reason=${r.unresolvedReason}`);
+      console.log(`  BLOCK  provider=${r.csvRow.providerListingId}  name="${r.csvRow.internalName}"  reason=${r.unresolvedReason}`);
     }
   }
 
-  console.log("\n--- Listings to insert ---");
+  console.log("\n--- Listings in source ---");
   for (const r of plan.resolved) {
     const rooms = r.roomIds.length > 0 ? r.roomNames.join("+") : `UNRESOLVED(${r.unresolvedReason})`;
     console.log(
@@ -197,84 +187,59 @@ function printCheckPlan(plan: CheckPlan): void {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Apply: wipe + reload in a single transaction
-// ---------------------------------------------------------------------------
-
-async function applyWipeAndReload(plan: CheckPlan): Promise<ApplyTotals> {
-  const totals: ApplyTotals = {
-    refsCleared: 0,
-    importRowsNulled: 0,
-    listingsDeleted: 0,
-    listingsInserted: 0,
-    mappingsInserted: 0,
-    unresolvedMappings: 0,
-    errors: 0,
-  };
-
-  try {
-    await prisma.$transaction(
-      async (tx) => {
-        // 1. Null resolved_channel_listing_id (Restrict FK)
-        const nulled = await tx.provider_reservation_import_rows.updateMany({
-          where: { resolved_channel_listing_id: { not: null } },
-          data: { resolved_channel_listing_id: null },
-        });
-        totals.importRowsNulled = nulled.count;
-
-        // 2. Wipe reservation_external_refs (Restrict FK)
-        const refsDeleted = await tx.reservation_external_refs.deleteMany({});
-        totals.refsCleared = refsDeleted.count;
-
-        // 3. Wipe channel_listings (cascades aliases + mappings)
-        const listingsDeleted = await tx.channel_listings.deleteMany({});
-        totals.listingsDeleted = listingsDeleted.count;
-
-        // 4+5. Insert 59 listings + their room mappings
-        for (const row of plan.resolved) {
-          const listing = await tx.channel_listings.create({
-            data: {
-              external_account_id: plan.externalAccountId,
-              provider_listing_id: row.csvRow.providerListingId,
-              owner: row.csvRow.owner,
-              title: row.csvRow.title,
-              internal_name: row.csvRow.internalName,
-              public_url: row.csvRow.url,
-              status: "listed",
-              listing_type: "home",
-              source_metadata: row.csvRow.sourceMetadata as object,
-            },
-            select: { id: true },
-          });
-          totals.listingsInserted++;
-
-          if (row.roomIds.length === 0) {
-            totals.unresolvedMappings++;
-            continue;
-          }
-          for (let i = 0; i < row.roomIds.length; i++) {
-            await tx.listing_room_mappings.create({
-              data: {
-                channel_listing_id: listing.id,
-                room_id: row.roomIds[i],
-                mapping_role: "full_occupancy",
-                sort_order: i + 1,
-                notes: "",
-              },
-            });
-            totals.mappingsInserted++;
-          }
+/** All validation and writes share one transaction; conflicts abort the entire seed. */
+export async function applySeed(db: PrismaClient, rows: ListingsCsvRow[], opts: RunOptions): Promise<number> {
+  return db.$transaction(async (tx) => {
+    await lockDynamicTitleMutation(tx);
+    const account = await tx.external_accounts.findFirst({
+      where: { channel: { slug: "airbnb" }, account_key: "airbnb-main" }, select: { id: true },
+    });
+    if (!account) throw new Error("No airbnb external_account found. Run listings ingest first.");
+    const seen = new Set<string>();
+    const inserts: Array<{ row: ListingsCsvRow; roomIds: string[] }> = [];
+    for (const row of rows) {
+      if (!row.providerListingId.trim() || !row.title.trim() || seen.has(row.providerListingId)) {
+        throw new Error(`Invalid or duplicate listing ID/title: ${row.providerListingId}`);
+      }
+      seen.add(row.providerListingId);
+      const resolved = await resolveRoomIds(row, opts, tx);
+      if ("error" in resolved) throw new Error(`Listing ${row.providerListingId}: ${resolved.error}`);
+      const existing = await tx.channel_listings.findUnique({
+        where: { provider_listing_id: row.providerListingId },
+        select: { external_account_id: true, listing_room_mappings: { select: { room_id: true, mapping_role: true, status: true, archived_at: true } } },
+      });
+      if (existing) {
+        const active = existing.listing_room_mappings.filter(m => m.status === "active" && m.archived_at === null);
+        const expected = [...resolved.roomIds].sort();
+        if (existing.external_account_id !== account.id || active.length !== expected.length ||
+            active.some(m => m.mapping_role !== "full_occupancy") ||
+            active.map(m => m.room_id).sort().some((id, i) => id !== expected[i])) {
+          throw new Error(`Listing ${row.providerListingId} conflicts with existing account or mappings; resolve manually`);
         }
-      },
-      { timeout: 60000 },
-    );
-  } catch (err) {
-    console.error("Transaction failed:", err);
-    totals.errors++;
-  }
-
-  return totals;
+        continue;
+      }
+      inserts.push({ row, roomIds: resolved.roomIds });
+    }
+    const roomIds = inserts.flatMap(entry => entry.roomIds);
+    await lockDynamicTitleRooms(tx, roomIds);
+    for (const { row, roomIds: ids } of inserts) {
+      const listing = await tx.channel_listings.create({ data: {
+        external_account_id: account.id, provider_listing_id: row.providerListingId,
+        owner: row.owner === "listings" ? "mujo" : row.owner, title: row.title,
+        internal_name: row.internalName, status: row.status || "listed", public_url: row.url || null,
+        source_metadata: row.sourceMetadata as Prisma.InputJsonObject,
+      } });
+      for (const [index, roomId] of ids.entries()) {
+        await tx.listing_room_mappings.create({ data: {
+          channel_listing_id: listing.id, room_id: roomId, mapping_role: "full_occupancy", sort_order: index + 1,
+        } });
+      }
+    }
+    await syncDynamicTitlesForRooms(tx, roomIds);
+    return inserts.length;
+  }, { timeout: 120000, isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
 }
+
 
 // ---------------------------------------------------------------------------
 // Main
@@ -288,42 +253,26 @@ async function main(): Promise<void> {
   );
   console.log(`  Database: ${isAzureDatabase() ? "Azure" : "local"}`);
 
-  if (opts.apply && isAzureDatabase() && process.env.JM_LISTINGS_SOT_AZURE_OK !== "1") {
-    console.error("\nRefusing to apply against Azure without JM_LISTINGS_SOT_AZURE_OK=1.");
-    process.exit(2);
-  }
+  assertApplyAllowed(opts.apply, process.env.DATABASE_URL ?? "", process.env.JM_LISTINGS_SOT_AZURE_OK);
 
   const plan = await buildCheckPlan(opts);
   printCheckPlan(plan);
 
-  if (!opts.apply) {
-    const unresolved = plan.resolved.filter((r) => r.unresolvedReason).length;
-    if (unresolved > 0) {
-      console.log(`\nCHECK: ${unresolved} unresolved mappings. Investigate before applying.`);
-    } else {
-      console.log(`\nCHECK: all ${plan.mergedRows.length} rows resolve cleanly. Run --apply to proceed.`);
-    }
-    return;
+  const unresolved = plan.resolved.filter((r) => r.unresolvedReason).length;
+  if (unresolved > 0) {
+    console.log(`\nCHECK: ${unresolved} unresolved mappings. Investigate these mappings.`);
+  } else {
+    console.log(`\nCHECK: all ${plan.mergedRows.length} rows resolve cleanly; existing mapping conflicts are checked during apply.`);
   }
-
-  console.log("\nApplying wipe-and-reload...");
-  const totals = await applyWipeAndReload(plan);
-
-  console.log("\n=== Apply complete ===");
-  console.log(`  import_rows nulled:     ${totals.importRowsNulled}`);
-  console.log(`  reservation_refs wiped: ${totals.refsCleared}`);
-  console.log(`  listings deleted:       ${totals.listingsDeleted}`);
-  console.log(`  listings inserted:      ${totals.listingsInserted}`);
-  console.log(`  mappings inserted:      ${totals.mappingsInserted}`);
-  console.log(`  unresolved mappings:    ${totals.unresolvedMappings}`);
-  console.log(
-    `\nSummary: deletes=${totals.listingsDeleted} inserts=${totals.listingsInserted} mappings=${totals.mappingsInserted} errors=${totals.errors}`,
-  );
-
-  if (totals.errors > 0) process.exitCode = 1;
+  if (opts.apply) {
+    const created = await applySeed(prisma, plan.mergedRows, opts);
+    console.log(`APPLY: created ${created} listings; existing records preserved.`);
+  } else {
+    console.log("Check makes no changes.");
+  }
 }
 
-main()
+if (require.main === module) main()
   .then(() => prisma.$disconnect())
   .catch((err) => {
     console.error("seed-listings-sot failed:", err);

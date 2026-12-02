@@ -83,7 +83,7 @@ async function runFolderWatch(targetKind: "listings" | "reservations", sourceAcc
         : "text/csv";
 
     const child = targetKind === "reservations"
-      ? await (await import("./services/reservations.js")).processReservationSync(buffer, mimeType, sourceAccount, dryRun, file.relative_path, { replaceMode: true })
+      ? await (await import("./services/reservations.js")).processReservationSync(buffer, mimeType, sourceAccount, dryRun, file.relative_path)
       : await (await import("./services/listings.js")).processListingSync(buffer, mimeType, sourceAccount, dryRun, file.relative_path);
 
     summary.processed += child.processed;

@@ -210,12 +210,12 @@ export function registerIngestRoutes(app: Express): void {
       return;
     }
 
-    if ((body.replaceMode === true || body.replaceMode === "true") && dryRun) {
-      res.status(400).json(createEmptyIngestSummary("reservations", dryRun, [
+    if (replaceMode) {
+      res.status(409).json(createEmptyIngestSummary("reservations", dryRun, [
         {
-          code: "MISSING_DRY_RUN",
+          code: "REPLACE_MODE_UNSUPPORTED",
           field: "replaceMode",
-          message: "replaceMode cannot be combined with dryRun=true; replace is destructive and requires a real run.",
+          message: "Reservation replacement is disabled to preserve historical bookings. Use incremental import.",
         },
       ]));
       return;
@@ -232,7 +232,7 @@ export function registerIngestRoutes(app: Express): void {
           req.file.originalname,
           { replaceMode },
         );
-        const replaceBlocked = summary.errors.find((err) => err.code === "REPLACE_BLOCKED_BY_TAX_EXPORT");
+        const replaceBlocked = summary.errors.find((err) => err.code === "REPLACE_MODE_UNSUPPORTED");
         if (replaceBlocked) {
           res.status(409).json(summary);
           return;

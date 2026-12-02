@@ -10,6 +10,7 @@ const room = {
   room_name: "Room 101",
   room_type: "Standard",
   status: "Vacant",
+  is_active: true,
   floor: 1,
   created_at: new Date("2026-01-01T00:00:00.000Z"),
 };
@@ -44,13 +45,16 @@ function createPrismaMock(options: {
   const roomResult: typeof room | null = "room" in options ? options.room ?? null : room;
   const reservationResult: typeof reservation | null = "reservation" in options ? options.reservation ?? null : reservation;
   const tx: RoomStatusTransactionClient = {
+    $queryRaw: async <T>() => [] as T,
     rooms: {
+      findUnique: async () => roomResult,
       update: async ({ data }: { data: { status: string } }) => {
         calls.push(`room:${data.status}`);
         return { ...(roomResult ?? room), status: data.status };
       },
     },
     reservations: {
+      findFirst: async () => reservationResult,
       update: async ({ data }: { data: { status: string } }) => {
         calls.push(`reservation:${data.status}`);
         if (options.throwOnReservationUpdate) throw new Error("reservation update failed");
@@ -92,6 +96,40 @@ describe("applyRoomStatusUpdate", () => {
 
     assert.equal(result.status, 400);
     assert.equal(result.body.error, "Invalid room status");
+    assert.deepEqual(calls, []);
+  });
+
+  it("rejects archived rooms without changing the room or reservation", async () => {
+    const { prisma, calls } = createPrismaMock({ room: { ...room, is_active: false } });
+    const result = await applyRoomStatusUpdate(prisma, room.id, "Checked In", today);
+    assert.equal(result.status, 404);
+    assert.deepEqual(calls, []);
+  });
+
+  it("rechecks activity after waiting for an archival lock", async () => {
+    let active = true;
+    let releaseLock!: () => void;
+    let lockStarted!: () => void;
+    const started = new Promise<void>((resolve) => { lockStarted = resolve; });
+    const released = new Promise<void>((resolve) => { releaseLock = resolve; });
+    const { prisma, calls } = createPrismaMock({});
+    const tx: RoomStatusTransactionClient = {
+      $queryRaw: async <T>() => { lockStarted(); await released; return [] as T; },
+      rooms: {
+        findUnique: async () => ({ ...room, is_active: active }),
+        update: async () => { calls.push("room write"); return room; },
+      },
+      reservations: {
+        findFirst: async () => reservation,
+        update: async () => { calls.push("reservation write"); return reservation; },
+      },
+    };
+    prisma.$transaction = async <T>(callback: (client: RoomStatusTransactionClient) => Promise<T>) => callback(tx);
+    const pending = applyRoomStatusUpdate(prisma, room.id, "Checked In", today);
+    await started;
+    active = false;
+    releaseLock();
+    assert.equal((await pending).status, 404);
     assert.deepEqual(calls, []);
   });
 

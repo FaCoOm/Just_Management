@@ -4,17 +4,15 @@
  * Default mode is `--check`, which is read-only and prints the merge/delete
  * plan for the known surplus rooms.
  *
- * Apply mode rewrites FK references room-by-room, then deletes each surplus
- * room. Azure mutations require `JM_ROOMS_SOT_AZURE_OK=1`.
+ * Apply mode is disabled until merges preserve operator data and titles.
  *
  * Run:
  *   npm --prefix backend run merge:surplus-rooms          # equivalent to --check
  *   npm --prefix backend run merge:surplus-rooms -- --check
- *   JM_ROOMS_SOT_AZURE_OK=1 npm --prefix backend run merge:surplus-rooms -- --apply
  */
 
 import process from "node:process";
-import { Prisma, PrismaClient } from "@prisma/client";
+import { PrismaClient } from "@prisma/client";
 import { findPropertyBySlug } from "../src/lib/rooms-source-of-truth";
 
 const prisma = new PrismaClient();
@@ -117,13 +115,6 @@ const SURPLUS_ROOM_SPECS: SurplusRoomSpec[] = [
   },
   {
     kind: "merge",
-    surplusPropertySlug: "theo",
-    surplusRoomNumber: "B20.12A Main",
-    canonicalPropertySlug: "theo",
-    canonicalRoomNumber: "B20.12A",
-  },
-  {
-    kind: "merge",
     surplusPropertySlug: "cc",
     surplusRoomNumber: "303 (301 cÅ©)",
     canonicalPropertySlug: "cc",
@@ -152,13 +143,9 @@ const SURPLUS_ROOM_SPECS: SurplusRoomSpec[] = [
 
 function parseOptions(argv: string[]): RunOptions {
   const apply = argv.includes("--apply");
+  if (apply && argv.includes("--check")) throw new Error("Choose either --check or --apply, not both.");
   const check = argv.includes("--check") || !apply;
   return { apply, check };
-}
-
-function isAzureDatabase(): boolean {
-  const url = process.env.DATABASE_URL ?? "";
-  return url.includes("postgres.database.azure.com");
 }
 
 function roomKey(propertySlug: string, roomNumber: string): string {
@@ -181,7 +168,7 @@ function collectUnexpectedRoomReferences(references: RoomReferenceSummary): Coun
   ].filter((entry) => entry.count > 0);
 }
 
-function validateSpecsAgainstSoT(): void {
+export function validateSpecsAgainstSoT(): void {
   for (const spec of SURPLUS_ROOM_SPECS) {
     const surplusProperty = findPropertyBySlug(spec.surplusPropertySlug);
     if (!surplusProperty) {
@@ -343,7 +330,7 @@ function printPlan(plan: PlannedRoomMutation[], opts: RunOptions): void {
   console.log(`  Planned surplus rooms: ${plan.length}`);
   console.log(`  Merge targets: ${mergeCount}`);
   console.log(`  Delete-only targets: ${deleteOnlyCount}`);
-  console.log("\n=== Planned room actions ===");
+  console.log("\n=== Historical room actions (hypothetical; apply disabled) ===");
 
   for (const entry of plan) {
     if (isMergePlanEntry(entry)) {
@@ -354,7 +341,7 @@ function printPlan(plan: PlannedRoomMutation[], opts: RunOptions): void {
     } else {
       console.log(
         `  DELETE  ${entry.spec.surplusPropertySlug} / "${entry.spec.surplusRoomNumber}"  id=${entry.surplusRoom.id}` +
-          "  (delete-only composite; mappings/allocations dropped)",
+          "  (delete-only composite; mappings/allocations would have been dropped)",
       );
     }
 
@@ -382,153 +369,24 @@ function printPlan(plan: PlannedRoomMutation[], opts: RunOptions): void {
   }
 }
 
-function assertPlanIsSafe(plan: PlannedRoomMutation[]): void {
-  for (const entry of plan) {
-    const unexpectedBlockers = collectUnexpectedRoomReferences(entry.references);
 
-    if (unexpectedBlockers.length > 0) {
-      throw new Error(
-        `Refusing to mutate ${entry.spec.surplusPropertySlug} / "${entry.spec.surplusRoomNumber}": ` +
-          unexpectedBlockers.map((blocker) => `${blocker.table}=${blocker.count}`).join(", "),
-      );
-    }
-
-    if (isDeleteOnlyPlanEntry(entry) && entry.references.reservationPrimaryRoomRefs > 0) {
-      throw new Error(
-        `Refusing to delete-only ${entry.spec.surplusPropertySlug} / "${entry.spec.surplusRoomNumber}": ` +
-          `reservations.primary_room_id=${entry.references.reservationPrimaryRoomRefs}. ` +
-          "Manually re-allocate those reservations first.",
-      );
-    }
-  }
-}
-
-async function reassignListingRoomMappings(
-  tx: Prisma.TransactionClient,
-  surplusRoomId: string,
-  canonicalRoomId: string,
-): Promise<void> {
-  const mappings = await tx.listing_room_mappings.findMany({
-    where: { room_id: surplusRoomId },
-    select: { id: true, channel_listing_id: true },
-    orderBy: { created_at: "asc" },
-  });
-
-  for (const mapping of mappings) {
-    const canonicalMapping = await tx.listing_room_mappings.findFirst({
-      where: {
-        channel_listing_id: mapping.channel_listing_id,
-        room_id: canonicalRoomId,
-      },
-      select: { id: true },
-    });
-
-    if (canonicalMapping) {
-      await tx.listing_room_mappings.delete({ where: { id: mapping.id } });
-    } else {
-      await tx.listing_room_mappings.update({
-        where: { id: mapping.id },
-        data: { room_id: canonicalRoomId },
-      });
-    }
-  }
-}
-
-async function reassignReservationRoomAllocations(
-  tx: Prisma.TransactionClient,
-  surplusRoomId: string,
-  canonicalRoomId: string,
-): Promise<void> {
-  const allocations = await tx.reservation_room_allocations.findMany({
-    where: { room_id: surplusRoomId },
-    select: { id: true, reservation_id: true },
-    orderBy: { created_at: "asc" },
-  });
-
-  for (const allocation of allocations) {
-    const canonicalAllocation = await tx.reservation_room_allocations.findUnique({
-      where: {
-        reservation_id_room_id: {
-          reservation_id: allocation.reservation_id,
-          room_id: canonicalRoomId,
-        },
-      },
-      select: { id: true },
-    });
-
-    if (canonicalAllocation) {
-      await tx.reservation_room_allocations.delete({ where: { id: allocation.id } });
-    } else {
-      await tx.reservation_room_allocations.update({
-        where: { id: allocation.id },
-        data: { room_id: canonicalRoomId },
-      });
-    }
-  }
-}
-
-async function applyMerge(tx: Prisma.TransactionClient, entry: PlannedMergeRoomMutation): Promise<void> {
-  await reassignListingRoomMappings(tx, entry.surplusRoom.id, entry.canonicalRoom.id);
-  await reassignReservationRoomAllocations(tx, entry.surplusRoom.id, entry.canonicalRoom.id);
-  await tx.reservations.updateMany({
-    where: { primary_room_id: entry.surplusRoom.id },
-    data: { primary_room_id: entry.canonicalRoom.id },
-  });
-  await tx.rooms.delete({ where: { id: entry.surplusRoom.id } });
-}
-
-async function applyDeleteOnly(tx: Prisma.TransactionClient, entry: PlannedDeleteOnlyRoomMutation): Promise<void> {
-  const primaryRefs = await tx.reservations.count({
-    where: { primary_room_id: entry.surplusRoom.id },
-  });
-
-  if (primaryRefs > 0) {
-    throw new Error(
-      `Refusing to delete-only ${entry.spec.surplusPropertySlug} / "${entry.spec.surplusRoomNumber}": ` +
-        `reservations.primary_room_id=${primaryRefs}. Manually re-allocate those reservations first.`,
-    );
-  }
-
-  await tx.listing_room_mappings.deleteMany({ where: { room_id: entry.surplusRoom.id } });
-  await tx.reservation_room_allocations.deleteMany({ where: { room_id: entry.surplusRoom.id } });
-  await tx.rooms.delete({ where: { id: entry.surplusRoom.id } });
-}
-
-async function applyPlan(plan: PlannedRoomMutation[]): Promise<void> {
-  for (const entry of plan) {
-    await prisma.$transaction(async (tx) => {
-      if (isMergePlanEntry(entry)) {
-        await applyMerge(tx, entry);
-      } else {
-        await applyDeleteOnly(tx, entry);
-      }
-    });
-  }
+export function reportRetiredRooms(): void {
+  console.log('\n  UNRESOLVED / MANUAL: theo / "B20.12A Main" and retired "B20.12A" have no canonical target in the 43-room source of truth. No replacement is inferred.');
 }
 
 async function main(): Promise<void> {
-  validateSpecsAgainstSoT();
-
   const opts = parseOptions(process.argv.slice(2));
-  if (opts.apply && isAzureDatabase() && process.env.JM_ROOMS_SOT_AZURE_OK !== "1") {
-    console.error("\nRefusing to apply against Azure DATABASE_URL without JM_ROOMS_SOT_AZURE_OK=1.");
-    process.exit(2);
+  if (opts.apply) {
+    throw new Error("Room mutations refused: preserving operator mappings, selections, and reservation history cannot be guaranteed. Resolve each case manually; no changes were made.");
   }
-
+  validateSpecsAgainstSoT();
   const plan = await buildPlan();
   printPlan(plan, opts);
-
-  if (!opts.apply) {
-    console.log("\nCHECK mode complete. Re-run with --apply to execute the plan.");
-    return;
-  }
-
-  assertPlanIsSafe(plan);
-  await applyPlan(plan);
-  console.log("\nApply complete.");
+  reportRetiredRooms();
+  console.log("\nCHECK mode complete. Apply is disabled; this check makes no changes.");
 }
 
-main()
+if (require.main === module) main()
   .then(() => prisma.$disconnect())
   .catch((err: unknown) => {
     console.error("merge-surplus-rooms failed:", err);

@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { useMutation, useQueryClient, useQueries } from "@tanstack/react-query";
 import { createRestRepositories } from "@/lib/repositories";
+import { inventoryRepository } from "@/lib/repositories/rest-repositories";
 import { dashboardKeys } from "@/lib/query-keys";
 import { toDashboardGuest } from "@/hooks/use-dashboard-data";
 import { useVietnamClock } from "@/hooks/use-vietnam-clock";
@@ -105,6 +106,19 @@ export function useUpdateRoomStatus() {
   return useMutation({
     mutationFn: ({ roomId, status }: { roomId: string; status: RoomStatus }) =>
       repos.rooms.updateStatus(roomId, status),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: dashboardKeys.rooms });
+      void queryClient.invalidateQueries({ queryKey: dashboardKeys.reservations });
+      void queryClient.invalidateQueries({ queryKey: dashboardKeys.summary(today) });
+    },
+  });
+}
+
+export function useBulkUpdateRoomStatus() {
+  const queryClient = useQueryClient();
+  const { today } = useVietnamClock();
+  return useMutation({
+    mutationFn: ({ roomIds, status }: { roomIds: string[]; status: RoomStatus }) => inventoryRepository.bulkUpdateStatus(roomIds, status),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: dashboardKeys.rooms });
       void queryClient.invalidateQueries({ queryKey: dashboardKeys.reservations });

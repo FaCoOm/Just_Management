@@ -15,6 +15,7 @@ export const ingestErrorCodes = [
   "CONFIG_AUTH_FAILURE",
   "SYNC_NOT_IMPLEMENTED",
   "REPLACE_BLOCKED_BY_TAX_EXPORT",
+  "REPLACE_MODE_UNSUPPORTED",
   "IDEMPOTENCY_CONFLICT",
 ] as const;
 export type IngestErrorCode = (typeof ingestErrorCodes)[number];
@@ -62,8 +63,7 @@ export interface BaseIngestJsonRequest {
   records?: unknown[];
   /**
    * Reservations only. When true, the channel/account scope identified by
-   * `sourceAccount` is wiped (reservations + cascade-linked rows) before the
-   * import runs. Incompatible with `dryRun: true`.
+   * `sourceAccount` would be replaced. Currently rejected to protect history.
    */
   replaceMode?: boolean;
 }
@@ -80,8 +80,7 @@ export interface BaseIngestMultipartRequest {
   };
   /**
    * Reservations only. When the multipart body field `replaceMode` is the
-   * literal string `"true"`, the route wipes reservations for
-   * `sourceAccount` before importing. Incompatible with `dryRun: true`.
+   * literal string `"true"`, replacement is rejected to protect history.
    */
   replaceMode?: "true" | "false";
 }

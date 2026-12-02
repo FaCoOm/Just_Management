@@ -34,8 +34,7 @@ async function main() {
     "text/csv",
     "airbnb-main",
     isDryRun,
-    "reservations.csv",
-    { replaceMode: true }
+    "reservations.csv"
   );
 
   console.log("\nIngestion Summary:");

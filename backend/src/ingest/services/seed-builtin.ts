@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { PrismaClient } from "@prisma/client";
 import { createEmptyIngestSummary, type IngestSummaryResponse } from "../contracts";
+import { lockDynamicTitleMutation, lockDynamicTitleRooms, syncDynamicTitlesForListing } from "../../lib/dynamic-room-titles";
 
 const prisma = new PrismaClient();
 
@@ -186,12 +187,18 @@ export async function processBuiltInSeed(sourceDirInput: string | undefined, isD
         const owner = OWNER_KEYS[ownerLabel] ?? "mujo";
         const account = accounts.Mujo;
         const row = sourceRowObject(listing.sourceRows?.Mujo);
-        const before = await prisma.channel_listings.findUnique({
+        const before = await prisma.$transaction(async tx => {
+          await lockDynamicTitleMutation(tx);
+          const existing = await tx.channel_listings.findUnique({
           where: { provider_listing_id: providerListingId },
           select: { id: true },
-        });
+          });
+          if (existing) {
+            const mappings = await tx.listing_room_mappings.findMany({ where: { channel_listing_id: existing.id, status: "active", archived_at: null }, select: { room_id: true } });
+            await lockDynamicTitleRooms(tx, mappings.map(mapping => mapping.room_id));
+          }
 
-        await prisma.channel_listings.upsert({
+        const saved = await tx.channel_listings.upsert({
           where: { provider_listing_id: providerListingId },
           update: {
             external_account_id: account.id,
@@ -225,6 +232,9 @@ export async function processBuiltInSeed(sourceDirInput: string | undefined, isD
             source_metadata: { canonicalAccount: stringValue(listing.canonicalAccount), visibilityTier: stringValue(listing.visibilityTier), visibleInAccounts: visibleIn },
           },
         });
+          await syncDynamicTitlesForListing(tx, saved.id);
+          return existing;
+        });
 
         if (before) summary.updated += 1;
         else summary.created += 1;
@@ -248,9 +258,13 @@ export async function processBuiltInSeed(sourceDirInput: string | undefined, isD
     }
   } catch (err) {
     if (!isDryRun && syncRunId) {
-      await prisma.sync_runs.update({ where: { id: syncRunId }, data: { status: "failed", finished_at: new Date() } }).catch(() => undefined);
+      try {
+        await prisma.sync_runs.update({ where: { id: syncRunId }, data: { status: "failed", finished_at: new Date() } });
+      } catch (statusError) {
+        throw new AggregateError([err, statusError], "Built-in seed and failure status update failed");
+      }
     }
-    summary.errors.push({ code: "MALFORMED_FILE", message: err instanceof Error ? err.message : "Built-in seed failed" });
+    throw err;
   }
 
   return summary;

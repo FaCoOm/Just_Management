@@ -1,18 +1,20 @@
 import fs from "fs";
 import path from "path";
 import { createHmac, randomBytes } from "node:crypto";
-import { spawn } from "child_process";
+import { fork } from "child_process";
 import { createRequire } from "module";
 import { PrismaClient } from "@prisma/client";
+import { runDisposableVerification } from "./verify-ingestion-disposable";
+import { abortOnChildExit, shutdownChild, waitForOwnedServer } from "./verify-ingestion-server";
 
-const prisma = new PrismaClient();
-const PORT = Number(process.env.VERIFY_PORT ?? String(3100 + Math.floor(Math.random() * 1000)));
-const API_URL = `http://127.0.0.1:${PORT}/api/ingest`;
+let prisma: PrismaClient;
+let PORT: number;
+let API_URL: string;
+let serverAlive = false;
+let serverAbort: AbortController;
 const TSX_CLI = createRequire(import.meta.url).resolve("tsx/cli");
-const ALLOW_DB_WRITES = process.env.VERIFY_ALLOW_DB_WRITES === "true";
 const GOOGLE_SHEETS_VERIFY_ID = process.env.GOOGLE_SHEETS_SPREADSHEET_ID;
-const VERIFY_SESSION_SECRET =
-  process.env.ONE_SESSION_SECRET?.trim() || `verify-ingest-${randomBytes(32).toString("hex")}`;
+const VERIFY_SESSION_SECRET = `verify-ingest-${randomBytes(32).toString("hex")}`;
 const VERIFY_ORIGIN = "http://127.0.0.1:5173";
 
 function createOperatorSessionCookie(secret: string, ttlMs = 15 * 60 * 1000): string {
@@ -57,6 +59,7 @@ type IngestResponse = {
 };
 
 async function runTest(name: string, endpoint: string, filePath: string, dryRun: boolean, expectedCode: number, extraFields: Record<string, string> = {}) {
+  if (!serverAlive) throw new Error("Verification server is not running");
   console.log(`\n--- Running Test: ${name} ---`);
   const formData = new FormData();
   formData.append("sourceAccount", "airbnb-main");
@@ -75,6 +78,7 @@ async function runTest(name: string, endpoint: string, filePath: string, dryRun:
 
   const response = await fetch(`${API_URL}/${endpoint}`, {
     method: "POST",
+    signal: serverAbort.signal,
     headers: getIngestAuthHeaders(),
     body: formData,
   });
@@ -87,25 +91,6 @@ async function runTest(name: string, endpoint: string, filePath: string, dryRun:
     throw new Error(`Test failed: Expected status ${expectedCode}, got ${response.status}`);
   }
   return json as IngestResponse;
-}
-
-async function waitForServerReady(timeoutMs = 15000) {
-  const startedAt = Date.now();
-
-  while (Date.now() - startedAt < timeoutMs) {
-    try {
-      const response = await fetch(`http://127.0.0.1:${PORT}/health`);
-      if (response.ok) {
-        return;
-      }
-    } catch {
-      // retry until timeout
-    }
-
-    await new Promise((resolve) => setTimeout(resolve, 250));
-  }
-
-  throw new Error(`Server did not become ready on port ${PORT} within ${timeoutMs}ms`);
 }
 
 async function verifyDb() {
@@ -123,29 +108,45 @@ async function verifyDb() {
   return { runs, deadLetters, listings, reservations };
 }
 
-async function main() {
+async function runVerification(allowDbWrites: boolean) {
+  prisma = new PrismaClient();
   console.log("Starting Verification Harness...");
-  console.log(`Using verification port ${PORT}`);
-  
-  const server = spawn(process.execPath, [TSX_CLI, "src/index.ts"], {
+  const server = fork(TSX_CLI, ["src/index.ts"], {
     cwd: path.resolve(__dirname, ".."),
-    stdio: "pipe",
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
     shell: false,
     env: {
-      ...process.env,
-      PORT: String(PORT),
+      PATH: process.env.PATH,
+      SystemRoot: process.env.SystemRoot,
+      TEMP: process.env.TEMP,
+      TMP: process.env.TMP,
+      HOME: process.env.HOME,
+      DATABASE_URL: process.env.DATABASE_URL,
+      PORT: "0",
       ONE_SESSION_SECRET: VERIFY_SESSION_SECRET,
-      M_MANAGEMENT_LISTINGS_CREATE_INVENTORY: "true",
       INGEST_SHEETS_PROVIDER: "withone",
+      INGEST_PIPELINE_ENABLED: "false",
+      INGEST_VERIFICATION_ISOLATED: "true",
+      M_MANAGEMENT_IMPORT_ROOT: "",
+      M_MANAGEMENT_WATCH_DIR: "",
+      ONE_CONNECTION_KEY: "",
+      ONE_SECRET_KEY: "",
+      ONE_WEBHOOK_SECRET: "",
+      GOOGLE_SHEETS_SPREADSHEET_ID: "",
     },
   });
 
   server.stdout.on("data", (data) => console.log(`[SERVER] ${data.toString().trim()}`));
   server.stderr.on("data", (data) => console.error(`[SERVER ERR] ${data.toString().trim()}`));
-
-  await waitForServerReady();
+  server.on("exit", () => { serverAlive = false; });
+  serverAbort = abortOnChildExit(server);
 
   try {
+    PORT = await waitForOwnedServer(server);
+    if (server.exitCode !== null || server.signalCode !== null) throw new Error("Verification server exited after readiness");
+    serverAlive = true;
+    API_URL = `http://127.0.0.1:${PORT}/api/ingest`;
+    console.log(`Owned verification server listening on port ${PORT}`);
     const beforeCounts = await verifyDb();
 
     // 1. Dry run - no DB mutations should occur
@@ -158,7 +159,7 @@ async function main() {
       throw new Error("Dry run mutated business tables.");
     }
 
-    if (ALLOW_DB_WRITES) {
+    if (allowDbWrites) {
     // 2. Main-happy real run
     const mainSummary = await runTest("Main-happy Real Run", "listings", "Main-happy.csv", false, 200);
     if (mainSummary.processed !== 3 || mainSummary.deadLetters !== 0) {
@@ -210,7 +211,7 @@ async function main() {
     }
     } else {
       console.log("\n--- Skipping DB Write Scenarios ---");
-      console.log("   Set VERIFY_ALLOW_DB_WRITES=true only against an isolated test DB to enable fixture writes.");
+      console.log("   External dry run only; use --disposable for the full isolated write suite.");
     }
 
     // 7. Google Sheets WithOne provider validation
@@ -219,13 +220,14 @@ async function main() {
     //    the route must reject with HTTP 400 + CONFIG_AUTH_FAILURE.
     console.log(`\n--- Running Test: Google Sheets WithOne Validation ---`);
     const sheetsWithoutKeyRes = await fetch(`${API_URL}/google-sheets`, {
+      signal: serverAbort.signal,
       method: "POST",
       headers: getIngestAuthHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({
         dryRun: true,
         sourceAccount: "airbnb-main",
         sourceType: "google-sheets",
-        spreadsheetId: GOOGLE_SHEETS_VERIFY_ID_TRIMMED.length > 0 ? GOOGLE_SHEETS_VERIFY_ID_TRIMMED : "verify-fake-id",
+        spreadsheetId: allowDbWrites ? "verify-fake-id" : GOOGLE_SHEETS_VERIFY_ID_TRIMMED.length > 0 ? GOOGLE_SHEETS_VERIFY_ID_TRIMMED : "verify-fake-id",
         targetKind: "listings",
       }),
     });
@@ -245,9 +247,10 @@ async function main() {
       throw new Error(`WithOne rejection should cite connectionKey: ${JSON.stringify(sheetsWithoutKeyJson)}`);
     }
 
-    if (HAS_LIVE_WITHONE_CREDS) {
+    if (HAS_LIVE_WITHONE_CREDS && !allowDbWrites) {
       console.log(`\n--- Running Test: Google Sheets WithOne Live Dry Run ---`);
       const liveSheetsRes = await fetch(`${API_URL}/google-sheets`, {
+        signal: serverAbort.signal,
         method: "POST",
         headers: getIngestAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
@@ -273,12 +276,13 @@ async function main() {
       }
     } else {
       console.log(`\n--- Skipping Live WithOne Sheets Test ---`);
-      console.log("   Set ONE_CONNECTION_KEY, ONE_SECRET_KEY (both non-placeholder), and GOOGLE_SHEETS_SPREADSHEET_ID to enable.");
+      console.log("   Live provider access is disabled for isolated verification.");
     }
 
     // 8. Pipeline scaffold status should be available without exposing secrets
     console.log(`\n--- Running Test: Pipeline Status ---`);
     const pipelineStatusRes = await fetch(`${API_URL}/pipeline/status`, {
+      signal: serverAbort.signal,
       headers: getIngestAuthHeaders(),
     });
     const pipelineStatusJson = await pipelineStatusRes.json();
@@ -287,7 +291,7 @@ async function main() {
     if (pipelineStatusRes.status !== 200) {
       throw new Error(`Pipeline status expected 200, got ${pipelineStatusRes.status}`);
     }
-    if (!Array.isArray(pipelineStatusJson.connectors) || pipelineStatusJson.phase !== "scaffolded") {
+    if (!Array.isArray(pipelineStatusJson.connectors) || pipelineStatusJson.phase !== "scaffolded" || pipelineStatusJson.enabled !== false) {
       throw new Error(`Pipeline status shape unexpected: ${JSON.stringify(pipelineStatusJson)}`);
     }
     const folderWatchConnector = pipelineStatusJson.connectors.find((connector: { mode?: string }) => connector.mode === "folder-watch");
@@ -301,6 +305,7 @@ async function main() {
     // 9. Pipeline built-in run now executes dry-run import preview
     console.log(`\n--- Running Test: Pipeline Built-In Dry Run ---`);
     const pipelineRunRes = await fetch(`${API_URL}/pipeline/run`, {
+      signal: serverAbort.signal,
       method: "POST",
       headers: getIngestAuthHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ dryRun: true, mode: "built-in", targetKind: "listings" }),
@@ -317,14 +322,28 @@ async function main() {
 
     await verifyDb();
 
-    console.log("\n✅ All verification scenarios executed successfully.");
+    console.log(allowDbWrites ? "\n✅ Full disposable verification completed successfully." : "\n✅ External dry-run scenarios completed successfully; write scenarios were skipped.");
   } catch (err) {
     console.error("Verification failed:", err);
-    process.exitCode = 1;
+    throw err;
   } finally {
-    await prisma.$disconnect();
-    server.kill();
+    await shutdownChild(server, () => prisma.$disconnect());
   }
 }
 
-main();
+async function main() {
+  if (process.env.VERIFY_ALLOW_DB_WRITES === "true") {
+    throw new Error("Direct write-enabled verification refused; use --disposable.");
+  }
+  if (process.argv.includes("--disposable")) {
+    await runDisposableVerification(runVerification);
+  } else {
+    await runVerification(false);
+  }
+}
+
+main().catch(async (error) => {
+  console.error("Verification failed:", error);
+  if (prisma) await prisma.$disconnect();
+  process.exitCode = 1;
+});

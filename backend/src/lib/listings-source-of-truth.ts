@@ -15,11 +15,18 @@
 
 import {
   ROOMS_SOURCE_OF_TRUTH,
-  findPropertyByParserPrefix,
-  findPropertyBySlug,
-  type SoTProperty,
-  type SoTRoom,
 } from "./rooms-source-of-truth";
+
+export interface ListingInventoryRoom {
+  roomName: string;
+  aliases?: string[];
+}
+
+export interface ListingInventoryProperty {
+  slug: string;
+  parserPrefix: string;
+  rooms: ListingInventoryRoom[];
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -118,7 +125,6 @@ const DRIFT_CATALOG: DriftEntry[] = [
   { propertySlug: "tc", surplus: "C12.02", canonical: "C 12.02" },
   { propertySlug: "ll", surplus: "coffee 3", canonical: "Coffee 3" },
   { propertySlug: "ll", surplus: "Latte 1", canonical: "Latte" },
-  { propertySlug: "theo", surplus: "B20.12A Main", canonical: "B20.12A" },
   { propertySlug: "ta", surplus: "The Alley 1", canonical: "Alley 1" },
   { propertySlug: "cc", surplus: "303 (301 cu)", canonical: "303" },
   { propertySlug: "cc", surplus: "303 (301 cÅ©)", canonical: "303" },
@@ -141,33 +147,21 @@ function findDrift(propertySlug: string, room: string): DriftEntry | undefined {
 const KNOWN_PREFIXES = ["LL", "TheO", "TO", "MH", "CC", "TC", "23", "TA", "Ruby"];
 
 function findRoomByName(
-  property: SoTProperty,
+  property: ListingInventoryProperty,
   roomName: string,
   opts: { caseSensitive?: boolean } = {},
-): SoTRoom | undefined {
+): ListingInventoryRoom[] {
   const target = roomName.trim();
-  if (opts.caseSensitive) {
-    return property.rooms.find((r) => r.roomName === target);
-  }
-  const targetLower = target.toLowerCase();
-  return property.rooms.find(
-    (r) => r.roomName.toLowerCase() === targetLower,
-  );
+  return property.rooms.filter((r) => [r.roomName, ...(r.aliases ?? [])].some((name) =>
+    opts.caseSensitive ? name === target : name.toLowerCase() === target.toLowerCase()));
 }
 
 function findPropertyContainingRoom(
   roomName: string,
-): { property: SoTProperty; room: SoTRoom } | undefined {
-  const target = roomName.trim().toLowerCase();
-  for (const property of ROOMS_SOURCE_OF_TRUTH) {
-    const room = property.rooms.find(
-      (r) => r.roomName.toLowerCase() === target,
-    );
-    if (room) {
-      return { property, room };
-    }
-  }
-  return undefined;
+  inventory: ListingInventoryProperty[],
+): { property: ListingInventoryProperty; room: ListingInventoryRoom }[] {
+  return inventory.flatMap((property) => findRoomByName(property, roomName)
+    .map((room) => ({ property, room })));
 }
 
 function collapseLeadingLetterSpace(s: string): string {
@@ -181,10 +175,12 @@ interface ParsedPrefix {
   error?: string;
 }
 
-function parsePrefix(internalName: string): ParsedPrefix {
+function parsePrefix(internalName: string, inventory: ListingInventoryProperty[]): ParsedPrefix {
   const normalized = internalName.replace(/\s+/g, " ").trim();
+  const prefixes = [...new Set([...KNOWN_PREFIXES, ...inventory.flatMap((p) => [p.parserPrefix, p.slug])])]
+    .sort((a, b) => b.length - a.length);
   const prefixPattern = new RegExp(
-    `^(${KNOWN_PREFIXES.join("|")})\\s*(?:-\\s*)?(.*)$`,
+    `^(${prefixes.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\s*(?:-\\s*)?(.*)$`,
     "i",
   );
   const match = normalized.match(prefixPattern);
@@ -197,7 +193,7 @@ function parsePrefix(internalName: string): ParsedPrefix {
     };
   }
   const [, rawPrefix, rawRest] = match;
-  const prefix = KNOWN_PREFIXES.find(
+  const prefix = prefixes.find(
     (p) => p.toLowerCase() === rawPrefix.toLowerCase(),
   );
   if (!prefix) {
@@ -218,6 +214,8 @@ function parsePrefix(internalName: string): ParsedPrefix {
 export interface NormalizeOptions {
   /** When true, allow drift that would map to a different building. */
   allowCrossBuilding?: boolean;
+  /** Explicit live inventory; omitted only by bootstrap callers. */
+  inventory?: ListingInventoryProperty[];
 }
 
 export function normalizeListingInternalName(
@@ -232,7 +230,8 @@ export function normalizeListingInternalName(
     };
   }
 
-  const parsed = parsePrefix(internalName);
+  const inventory = opts.inventory ?? ROOMS_SOURCE_OF_TRUTH;
+  const parsed = parsePrefix(internalName, inventory);
   if (parsed.errorCode) {
     return {
       roomNumbers: [],
@@ -241,7 +240,9 @@ export function normalizeListingInternalName(
     };
   }
 
-  const property = findPropertyByParserPrefix(parsed.prefix);
+  const properties = inventory.filter((p) => p.parserPrefix.toLowerCase() === parsed.prefix.toLowerCase() || p.slug.toLowerCase() === parsed.prefix.toLowerCase());
+  if (properties.length > 1) return { roomNumbers: [], errorCode: "AMBIGUOUS_LISTING_MATCH", error: `Prefix ${parsed.prefix} matches multiple properties` };
+  const property = properties[0];
   if (!property) {
     return {
       roomNumbers: [],
@@ -285,6 +286,9 @@ export function normalizeListingInternalName(
           error: `Composite part "${part}" resolves to ${resolved.propertySlug}, expected ${property.slug}`,
         };
       }
+      if (resolvedRooms.includes(resolved.roomNumbers[0])) {
+        return { roomNumbers: [], errorCode: "AMBIGUOUS_LISTING_MATCH", error: `Composite repeats room "${resolved.roomNumbers[0]}"` };
+      }
       resolvedRooms.push(...resolved.roomNumbers);
     }
     return {
@@ -298,26 +302,28 @@ export function normalizeListingInternalName(
 }
 
 function resolveSingleRoom(
-  property: SoTProperty,
+  property: ListingInventoryProperty,
   roomName: string,
   opts: NormalizeOptions,
 ): NormalizedListingName {
-  // 1. Exact match against this property's room list (case-sensitive).
-  // Case-insensitive matches fall through to the drift catalog so they
-  // are reported as within_building drift rather than "exact".
-  const exact = findRoomByName(property, roomName, { caseSensitive: true });
+  // 1. Match a unique room number or alias in this property.
+  const matches = findRoomByName(property, roomName);
+  if (matches.length > 1) return { roomNumbers: [], errorCode: "AMBIGUOUS_LISTING_MATCH", error: `Room "${roomName}" matches multiple rooms in ${property.slug}` };
+  const exact = matches[0];
   if (exact) {
     return {
       propertySlug: property.slug,
       roomNumbers: [exact.roomName],
-      driftType: "exact",
+      driftType: findRoomByName(property, roomName, { caseSensitive: true }).length ? "exact" : "within_building",
     };
   }
 
   // 2. Within-building drift via DRIFT_CATALOG.
   const drift = findDrift(property.slug, roomName);
   if (drift) {
-    const canonical = findRoomByName(property, drift.canonical);
+    const candidates = findRoomByName(property, drift.canonical);
+    if (candidates.length > 1) return { roomNumbers: [], errorCode: "AMBIGUOUS_LISTING_MATCH", error: `Room "${roomName}" matches multiple rooms in ${property.slug}` };
+    const canonical = candidates[0];
     if (canonical) {
       return {
         propertySlug: property.slug,
@@ -328,8 +334,10 @@ function resolveSingleRoom(
   }
 
   // 3. Cross-building search: does the room name exist in another property?
-  const elsewhere = findPropertyContainingRoom(roomName);
-  if (elsewhere && elsewhere.property.slug !== property.slug) {
+  const elsewhereMatches = findPropertyContainingRoom(roomName, opts.inventory ?? ROOMS_SOURCE_OF_TRUTH).filter((match) => match.property.slug !== property.slug);
+  if (elsewhereMatches.length > 1) return { roomNumbers: [], errorCode: "AMBIGUOUS_LISTING_MATCH", error: `Room "${roomName}" matches multiple properties` };
+  const elsewhere = elsewhereMatches[0];
+  if (elsewhere) {
     if (opts.allowCrossBuilding) {
       return {
         propertySlug: elsewhere.property.slug,

@@ -16,6 +16,7 @@ import { useVietnamClock } from "@/hooks/use-vietnam-clock";
 import { deriveRoomDisplayStatus } from "@/lib/room-status";
 import { BedDouble, Layers } from "lucide-react";
 import type { Property } from "@/types/database";
+import { InventoryManagement } from "./inventory-management";
 
 interface RoomTypeGroup {
   type: string;
@@ -99,6 +100,7 @@ export function RoomTypesPage() {
       <RoomTypesHeader propertyFilter={propertyFilter} setPropertyFilter={setPropertyFilter} properties={properties} />
       <div className="flex-1 overflow-y-auto">
         <div className="space-y-4 p-4">
+          <InventoryManagement mode="types" properties={properties} />
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
             <Card className="gap-3 py-4">
               <CardHeader className="flex flex-row items-center justify-between pb-0">
