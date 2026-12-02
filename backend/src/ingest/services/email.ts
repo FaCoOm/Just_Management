@@ -28,7 +28,7 @@ async function dispatchAttachment(
   if (targetKind === "listings") {
     return processListingSync(buffer, "text/csv", sourceAccount, isDryRun, "email-attachment");
   }
-  return processReservationSync(buffer, "text/csv", sourceAccount, isDryRun, "email-attachment", { replaceMode: true });
+  return processReservationSync(buffer, "text/csv", sourceAccount, isDryRun, "email-attachment");
 }
 
 function addInto(target: IngestSummaryResponse, source: IngestSummaryResponse): void {

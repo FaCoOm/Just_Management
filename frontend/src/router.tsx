@@ -125,6 +125,24 @@ const channelDistributionRoute = createRoute({
   ),
 });
 
+const otaMappingRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/otas/mapping",
+  component: lazyRouteComponent(() => import("@/components/otas/ota-mapping-page"), "OtaMappingPage"),
+});
+
+const otaProfilesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/otas/profiles",
+  component: lazyRouteComponent(() => import("@/components/otas/ota-profiles-page"), "OtaProfilesPage"),
+});
+
+const otaSyncLogsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/otas/sync-logs",
+  component: lazyRouteComponent(() => import("@/components/otas/ota-sync-logs-page"), "OtaSyncLogsPage"),
+});
+
 const staffRolesRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/staff",
@@ -183,6 +201,9 @@ const routeTree = rootRoute.addChildren([
   rateManagerRoute,
   billingInvoicesRoute,
   channelDistributionRoute,
+  otaMappingRoute,
+  otaProfilesRoute,
+  otaSyncLogsRoute,
   staffRolesRoute,
   maintenanceRoute,
   securityAccessRoute,

@@ -216,6 +216,29 @@ export function AppSidebar() {
         </SidebarGroup>
 
         <SidebarGroup>
+          <SidebarGroupLabel>OTAs</SidebarGroupLabel>
+          <SidebarGroupContent>
+            <SidebarMenu>
+              <SidebarMenuItem>
+                <SidebarMenuButton asChild isActive={pathname === "/otas/mapping"} data-testid="nav-ota-mapping">
+                  <Link to="/otas/mapping"><Globe /><span>OTA Mapping</span></Link>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+              <SidebarMenuItem>
+                <SidebarMenuButton asChild isActive={pathname === "/otas/profiles"} data-testid="nav-ota-profiles">
+                  <Link to="/otas/profiles"><FileText /><span>Profiles & Content</span></Link>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+              <SidebarMenuItem>
+                <SidebarMenuButton asChild isActive={pathname === "/otas/sync-logs"} data-testid="nav-ota-sync-logs">
+                  <Link to="/otas/sync-logs"><ClipboardList /><span>Sync & Dead Letters</span></Link>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+            </SidebarMenu>
+          </SidebarGroupContent>
+        </SidebarGroup>
+
+        <SidebarGroup>
           <SidebarGroupLabel>Administration</SidebarGroupLabel>
           <SidebarGroupContent>
             <SidebarMenu>

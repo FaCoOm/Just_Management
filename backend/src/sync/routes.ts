@@ -3,6 +3,7 @@ import { type NextFunction, type Request, type Response, type Router } from "exp
 import { type Prisma, type PrismaClient } from "@prisma/client";
 import { createRequest, type GuestRequestPrisma } from "../services/guest-request-service";
 import { registerBrowserApprovalRoutes } from "./browser-approvals";
+import { registerListingProfileRoutes } from "./listing-profiles";
 import { createSyncRouter, readSyncConfig, requireSyncAccount, requireSyncScope, type SyncConfig, type SyncCredential } from "./auth";
 
 const reservationSelect = {
@@ -57,6 +58,7 @@ export function registerSyncRoutes(
 ) {
   const router = createSyncRouter(config);
   registerBrowserApprovalRoutes(router, prisma);
+  registerListingProfileRoutes(router, prisma);
   router.get("/status", (_req, res) => {
     const credential = res.locals.syncCredential as SyncCredential;
     res.json({ ok: true, schemaVersion: 1, scopes: credential.scopes });

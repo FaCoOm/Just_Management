@@ -1,10 +1,12 @@
 import path from "node:path";
 import dotenv from "dotenv";
 
-dotenv.config({ path: path.resolve(__dirname, "../.env") });
-dotenv.config({ path: path.resolve(process.cwd(), "backend/.env") });
-dotenv.config({ path: path.resolve(process.cwd(), ".env") });
-dotenv.config();
+if (process.env.INGEST_VERIFICATION_ISOLATED !== "true") {
+  dotenv.config({ path: path.resolve(__dirname, "../.env") });
+  dotenv.config({ path: path.resolve(process.cwd(), "backend/.env") });
+  dotenv.config({ path: path.resolve(process.cwd(), ".env") });
+  dotenv.config();
+}
 
 import { validateEnv } from "./config/env-validator";
 
@@ -22,8 +24,12 @@ import { startFolderWatcher } from "./ingest/watchers/folder";
 import { WithOneProviderConnector } from "./integrations/provider-connector";
 import { prisma } from "./lib/prisma";
 import { registerOneRoutes } from "./routes/one";
+import { createOtaOperatorRouter } from "./routes/ota-operator";
+import { createOtaProfilesRouter } from "./routes/ota-profiles";
+import { createInventoryOperatorRouter } from "./routes/inventory-operator";
 import { registerTaxExportRoutes } from "./tax-export/routes";
 import { deriveOccupancyMetrics } from "./dashboard/occupancy";
+import { buildOccupancySeries } from "./dashboard/occupancy-series";
 import { applyRoomStatusUpdate } from "./room-status";
 import { registerTenantRoutes } from "./routes/tenants";
 import { registerStayRegistrationRoutes } from "./routes/stay-registrations";
@@ -33,6 +39,7 @@ import { registerCheckInOutRoutes } from "./routes/check-in-out";
 import { registerFolioRoutes } from "./routes/folios";
 import { createDiningEvent } from "./services/dining-event-service";
 import { createStaff } from "./services/staff-service";
+import { lockActiveReservationRoom } from "./services/reservation-room";
 
 const app = express();
 
@@ -136,6 +143,9 @@ app.use(
 );
 app.use(compression() as unknown as express.RequestHandler);
 app.use(express.json({ limit: "1mb" }));
+app.use("/api", createOtaOperatorRouter(prisma, isAllowedOrigin));
+app.use("/api", createOtaProfilesRouter(prisma, isAllowedOrigin));
+app.use("/api/inventory", createInventoryOperatorRouter(prisma, isAllowedOrigin));
 app.use((req, res, next) => {
   const startedAt = process.hrtime.bigint();
   const originalEnd = res.end;
@@ -361,61 +371,6 @@ function filterReservationsByStatus<T extends { status: string }>(
   return reservations.filter((reservation) => statuses.includes(reservation.status));
 }
 
-function buildOccupancySeries(input: {
-  days: number;
-  endDate: string;
-  properties: Array<{ id: string; total_rooms: number }>;
-  rooms: Array<{ id: string; property_id: string }>;
-  reservations: Array<{
-    id: string;
-    primary_room_id: string | null;
-    check_in_date: Date | string;
-    check_out_date: Date | string;
-    reservation_room_allocations: Array<{ room_id: string }>;
-  }>;
-}) {
-  const startDate = addDays(input.endDate, -(input.days - 1));
-  const totalRooms = input.properties.reduce((sum, property) => {
-    const propertyRoomCount = input.rooms.filter(
-      (room) => room.property_id === property.id
-    ).length;
-    return sum + (propertyRoomCount || property.total_rooms || 0);
-  }, 0);
-
-  return Array.from({ length: input.days }, (_, index) => {
-    const date = addDays(startDate, index);
-    const occupiedRooms = new Set<string>();
-
-    for (const reservation of input.reservations) {
-      const checkIn = toDateKey(reservation.check_in_date);
-      const checkOut = toDateKey(reservation.check_out_date);
-      if (!(checkIn <= date && date < checkOut)) continue;
-
-      if (reservation.reservation_room_allocations.length > 0) {
-        for (const allocation of reservation.reservation_room_allocations) {
-          occupiedRooms.add(allocation.room_id);
-        }
-        continue;
-      }
-
-      if (reservation.primary_room_id) {
-        occupiedRooms.add(reservation.primary_room_id);
-        continue;
-      }
-
-      occupiedRooms.add(`reservation:${reservation.id}`);
-    }
-
-    const occupied = occupiedRooms.size;
-    return {
-      date,
-      occupied,
-      available: Math.max(totalRooms - occupied, 0),
-      totalRooms,
-    };
-  });
-}
-
 // Health check
 app.get("/health", (_, res) => {
   res.json({ status: "ok", track: "B" });
@@ -527,7 +482,7 @@ app.get("/api/dashboard/summary", asyncHandler(async (req, res) => {
     updated_at: true,
   } satisfies Prisma.reservationsSelect;
 
-  const [properties, rooms, reservations, requests, maintenance, arrivals, departures, occupancyReservations] = await Promise.all([
+  const [properties, rooms, inventoryHistory, reservations, requests, maintenance, arrivals, departures, occupancyReservations] = await Promise.all([
     prisma.properties.findMany({
       where: propertyWhere,
       orderBy: { name: "asc" },
@@ -542,7 +497,7 @@ app.get("/api/dashboard/summary", asyncHandler(async (req, res) => {
       },
     }),
     prisma.rooms.findMany({
-      where: propertyId ? { property_id: propertyId } : undefined,
+      where: { is_active: true, ...(propertyId ? { property_id: propertyId } : {}) },
       select: {
         id: true,
         property_id: true,
@@ -553,6 +508,10 @@ app.get("/api/dashboard/summary", asyncHandler(async (req, res) => {
         floor: true,
         created_at: true,
       },
+    }),
+    prisma.rooms.findMany({
+      where: propertyId ? { property_id: propertyId } : undefined,
+      select: { id: true, created_at: true, archived_at: true },
     }),
     prisma.reservations.findMany({
       where: scopedReservationWhere,
@@ -646,7 +605,7 @@ app.get("/api/dashboard/summary", asyncHandler(async (req, res) => {
       (issue) => issue.property_id === property.id
     );
     const occupiedRooms = occupancyMetrics.perProperty.get(property.id)?.occupiedRooms ?? 0;
-    const totalRooms = propertyRooms.length || property.total_rooms || 1;
+    const totalRooms = propertyRooms.length;
 
     return {
       property,
@@ -656,7 +615,7 @@ app.get("/api/dashboard/summary", asyncHandler(async (req, res) => {
       departures: departureReservations.filter(
         (reservation) => reservation.property_id === property.id
       ).length,
-      occupancyRate: Math.round((occupiedRooms / totalRooms) * 100),
+      occupancyRate: totalRooms ? Math.round((occupiedRooms / totalRooms) * 100) : 0,
       occupiedRooms,
       maintenanceOpen: propertyMaintenance.filter(
         (issue) => issue.status !== "Resolved"
@@ -681,13 +640,11 @@ app.get("/api/dashboard/summary", asyncHandler(async (req, res) => {
       occupancyRate: occupancyMetrics.occupancyRate,
       maintenanceOpen: metrics.reduce((sum, metric) => sum + metric.maintenanceOpen, 0),
     },
-    occupancySeries: buildOccupancySeries({
-      days,
-      endDate: occupancyEndDate,
-      properties,
-      rooms,
-      reservations: occupancyReservations,
-    }),
+    occupancySeries: buildOccupancySeries(
+      Array.from({ length: days }, (_, index) => addDays(occupancyStartDate, index)),
+      inventoryHistory,
+      occupancyReservations,
+    ),
   });
 }));
 
@@ -738,32 +695,32 @@ app.post("/api/reservations", asyncHandler(async (req, res) => {
     return;
   }
 
-  if (primaryRoomId) {
-    const room = await prisma.rooms.findFirst({ where: { id: primaryRoomId, property_id: propertyId }, select: { id: true } });
-    if (!room) {
-      res.status(404).json({ error: "Room not found", errors: [{ field: "primary_room_id", message: "Room not found for selected property" }] });
-      return;
-    }
-  }
-
-  const reservation = await prisma.reservations.create({
-    data: {
-      property_id: propertyId,
-      primary_room_id: primaryRoomId,
-      status,
-      check_in_date: toDateOnly(checkInDate),
-      check_out_date: toDateOnly(checkOutDate),
-      guest_name: guestName,
-      guest_phone: optionalBodyString(body, "guest_phone", 80),
-      guest_email: optionalBodyString(body, "guest_email", 160),
-      adult_count: adultCount,
-      child_count: childCount,
-      infant_count: infantCount,
-      guest_count: guestCount,
-      operational_notes: optionalBodyString(body, "operational_notes", 1000) ?? "booking_source=Manual",
-      guest_notes: optionalBodyString(body, "guest_notes", 1000) ?? "",
-    },
+  const reservation = await prisma.$transaction(async (tx) => {
+    if (primaryRoomId && !await lockActiveReservationRoom(tx, primaryRoomId, propertyId)) return null;
+    return tx.reservations.create({
+      data: {
+        property_id: propertyId,
+        primary_room_id: primaryRoomId,
+        status,
+        check_in_date: toDateOnly(checkInDate),
+        check_out_date: toDateOnly(checkOutDate),
+        guest_name: guestName,
+        guest_phone: optionalBodyString(body, "guest_phone", 80),
+        guest_email: optionalBodyString(body, "guest_email", 160),
+        adult_count: adultCount,
+        child_count: childCount,
+        infant_count: infantCount,
+        guest_count: guestCount,
+        operational_notes: optionalBodyString(body, "operational_notes", 1000) ?? "booking_source=Manual",
+        guest_notes: optionalBodyString(body, "guest_notes", 1000) ?? "",
+      },
+    });
   });
+
+  if (!reservation) {
+    res.status(404).json({ error: "Room not found", errors: [{ field: "primary_room_id", message: "Room not found for selected property" }] });
+    return;
+  }
 
   res.status(201).json(reservation);
 }));
@@ -862,7 +819,7 @@ app.get("/api/reservations", asyncHandler(async (req, res) => {
 }));
 
 app.get("/api/stats/occupancy", asyncHandler(async (req, res) => {
-  setShortCache(res, 30);
+  setNoStore(res);
   const propertyId =
     typeof req.query.property_id === "string" ? req.query.property_id : undefined;
   const days = clampDays(
@@ -879,27 +836,13 @@ app.get("/api/stats/occupancy", asyncHandler(async (req, res) => {
   const startDate = addDays(endDate, -(days - 1));
   const endExclusive = addDays(endDate, 1);
 
-  const propertyWhere = propertyId ? { id: propertyId } : undefined;
-
-  const [properties, rooms, reservations] = await Promise.all([
-    prisma.properties.findMany({
-      where: propertyWhere,
-      orderBy: { name: "asc" },
-      select: {
-        id: true,
-        name: true,
-        slug: true,
-        total_rooms: true,
-        location: true,
-        status: true,
-        created_at: true,
-      },
-    }),
+  const [rooms, reservations] = await Promise.all([
     prisma.rooms.findMany({
       where: propertyId ? { property_id: propertyId } : undefined,
       select: {
         id: true,
-        property_id: true,
+        created_at: true,
+        archived_at: true,
       },
     }),
     prisma.reservations.findMany({
@@ -922,55 +865,11 @@ app.get("/api/stats/occupancy", asyncHandler(async (req, res) => {
     }),
   ]);
 
-  const totalRooms = propertyId
-    ? rooms.length || properties[0]?.total_rooms || 0
-    : properties.reduce((sum, property) => {
-        const propertyRoomCount = rooms.filter(
-          (room) => room.property_id === property.id
-        ).length;
-        return sum + (propertyRoomCount || property.total_rooms || 0);
-      }, 0);
-
-  const points = Array.from({ length: days }, (_, index) => {
-    const date = addDays(startDate, index);
-    const occupiedRooms = new Set<string>();
-
-    for (const reservation of reservations) {
-      const checkIn = toDateKey(reservation.check_in_date);
-      const checkOut = toDateKey(reservation.check_out_date);
-      const isActive = checkIn <= date && date < checkOut;
-
-      if (!isActive) {
-        continue;
-      }
-
-      if (reservation.reservation_room_allocations.length > 0) {
-        for (const allocation of reservation.reservation_room_allocations) {
-          occupiedRooms.add(allocation.room_id);
-        }
-        continue;
-      }
-
-      if (reservation.primary_room_id) {
-        occupiedRooms.add(reservation.primary_room_id);
-        continue;
-      }
-
-      occupiedRooms.add(`reservation:${reservation.id}`);
-    }
-
-    const occupied = occupiedRooms.size;
-    const available = Math.max(totalRooms - occupied, 0);
-
-    return {
-      date,
-      occupied,
-      available,
-      totalRooms,
-    };
-  });
-
-  res.json(points);
+  res.json(buildOccupancySeries(
+    Array.from({ length: days }, (_, index) => addDays(startDate, index)),
+    rooms,
+    reservations,
+  ));
 }));
 
 app.get("/api/reservations/:id", asyncHandler(async (req, res) => {
@@ -990,11 +889,11 @@ app.get("/api/reservations/:id", asyncHandler(async (req, res) => {
 // =============================================================================
 
 app.get("/api/rooms", asyncHandler(async (req, res) => {
-  setShortCache(res, 60);
+  setNoStore(res);
   const { property_id } = req.query;
   const pagination = getOptionalPagination(req.query);
   const includeCount = shouldIncludeCount(req.query);
-  const where: any = property_id ? { property_id: property_id as string } : {};
+  const where: Prisma.roomsWhereInput = { is_active: true, ...(property_id ? { property_id: property_id as string } : {}) };
   await sendListResponse(
     res,
     prisma.rooms.findMany({
@@ -1016,9 +915,9 @@ app.get("/api/rooms", asyncHandler(async (req, res) => {
 }));
 
 app.get("/api/rooms/:id", asyncHandler(async (req, res) => {
-  setShortCache(res, 60);
+  setNoStore(res);
   const room = await prisma.rooms.findUnique({
-    where: { id: req.params.id },
+    where: { id: req.params.id, is_active: true },
     select: {
       id: true,
       property_id: true,
@@ -1408,7 +1307,7 @@ app.use(
 // Start server
 // =============================================================================
 
-const PORT = process.env.PORT || 3001;
+const PORT = Number(process.env.PORT || 3001);
 
 async function startServer() {
   try {
@@ -1421,8 +1320,10 @@ async function startServer() {
     console.warn("Prisma warm-up failed; continuing startup", error);
   }
 
-  const server = app.listen(PORT, () => {
+  const server = app.listen({ port: PORT, ...(process.env.INGEST_VERIFICATION_ISOLATED === "true" ? { host: "127.0.0.1" } : {}) }, () => {
     console.log(`Just Management API server running on port ${PORT}`);
+    const address = server.address();
+    if (process.send && address && typeof address !== "string") process.send({ type: "verification-listening", port: address.port, address: address.address });
     startFolderWatcher();
   });
 

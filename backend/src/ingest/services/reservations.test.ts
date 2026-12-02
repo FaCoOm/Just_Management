@@ -19,6 +19,8 @@ function createReservationSyncDb(overrides?: {
   };
 
   const db = {
+    $queryRaw: vi.fn().mockResolvedValue([]),
+    rooms: { findFirst: vi.fn().mockResolvedValue({ id: "room-1" }) },
     channels: {
       findUnique: vi.fn().mockResolvedValue({ id: "channel-1" }),
       upsert: vi.fn().mockResolvedValue({ id: "channel-1" }),
@@ -41,6 +43,7 @@ function createReservationSyncDb(overrides?: {
               {
                 id: "ref-1",
                 reservation_id: "res-1",
+                channel_listing_id: "listing-1",
                 reservation: {
                   status: overrides.existingStatus,
                   adult_count: 2,
@@ -92,7 +95,7 @@ const sampleBooking = {
 };
 
 describe("processReservationSync compatibility and safety guards", () => {
-  it("blocks replaceMode=true with REPLACE_BLOCKED_BY_TAX_EXPORT without deleting reservations", async () => {
+  it.each([false, true])("blocks replaceMode before any database writes (dryRun=%s)", async (dryRun) => {
     const { db, client } = createReservationSyncDb({
       existingStatus: "pending",
       taxExportCount: 2,
@@ -102,24 +105,22 @@ describe("processReservationSync compatibility and safety guards", () => {
       Buffer.from(JSON.stringify([sampleBooking])),
       "application/json",
       "airbnb-main",
-      false,
+      dryRun,
       "reservations.json",
       { client, replaceMode: true },
     );
 
     expect(summary.errors).toEqual([
       expect.objectContaining({
-        code: "REPLACE_BLOCKED_BY_TAX_EXPORT",
+        code: "REPLACE_MODE_UNSUPPORTED",
         field: "replaceMode",
       }),
     ]);
     expect(db.reservations.deleteMany).not.toHaveBeenCalled();
-    expect(db.sync_runs.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { id: "run-1" },
-        data: expect.objectContaining({ status: "failed" }),
-      }),
-    );
+    expect(db.sync_runs.create).not.toHaveBeenCalled();
+    expect(db.channels.upsert).not.toHaveBeenCalled();
+    expect(db.external_accounts.upsert).not.toHaveBeenCalled();
+    expect(db.reservation_external_refs.findMany).not.toHaveBeenCalled();
   });
 
   it("runs incrementally when replaceMode is omitted without wiping reservations", async () => {
@@ -260,5 +261,40 @@ describe("processReservationSync compatibility and safety guards", () => {
         data: expect.objectContaining({ failure_code: "UNRESOLVED_LISTING" }),
       }),
     );
+  });
+
+  it.each([false, true])("rejects a room archived after resolution (dryRun=%s)", async (dryRun) => {
+    const { db, client } = createReservationSyncDb();
+    db.rooms.findFirst.mockResolvedValue(null);
+    const summary = await processReservationSync(
+      Buffer.from(JSON.stringify([sampleBooking])), "application/json", "airbnb-main", dryRun,
+      "reservations.json", { client },
+    );
+
+    expect(summary).toMatchObject({ created: 0, deadLetters: 1 });
+    expect(db.reservations.create).not.toHaveBeenCalled();
+    expect(db.reservation_room_allocations.create).not.toHaveBeenCalled();
+    expect(db.$queryRaw).toHaveBeenCalledTimes(dryRun ? 0 : 1);
+    if (!dryRun) expect(db.sync_dead_letters.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ failure_code: "UNRESOLVED_LISTING" }),
+    }));
+  });
+
+  it.each([[], [{ room_id: "room-1", room: { property_id: "prop-1" } }, { room_id: "room-2", room: { property_id: "prop-1" } }]])("keeps existing historical room assignments despite missing or composite current mappings", async (listingMappings) => {
+    const { db, client } = createReservationSyncDb({ existingStatus: "checked_out", listingMappings });
+    db.rooms.findFirst.mockResolvedValue(null);
+    const summary = await processReservationSync(
+      Buffer.from(JSON.stringify([sampleBooking])), "application/json", "airbnb-main", false,
+      "reservations.json", { client },
+    );
+
+    expect(summary).toMatchObject({ updated: 1, deadLetters: 0 });
+    expect(db.reservations.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.not.objectContaining({ primary_room_id: expect.anything() }),
+    }));
+    expect(db.reservation_room_allocations.create).not.toHaveBeenCalled();
+    expect(db.channel_listings.findMany).not.toHaveBeenCalled();
+    expect(db.reservation_external_refs.update.mock.calls[0][0].data).not.toHaveProperty("channel_listing_id");
+    expect(db.provider_reservation_import_rows.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ resolution_method: "existing-reference", resolved_channel_listing_id: "listing-1" }) }));
   });
 });

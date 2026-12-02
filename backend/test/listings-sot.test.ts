@@ -50,6 +50,22 @@ function assertError(
 // ---------------------------------------------------------------------------
 
 describe("normalizeListingInternalName", () => {
+  it("uses supplied inventory for created rooms, aliases and composites", () => {
+    const inventory = [{ slug: "ll", parserPrefix: "LL", rooms: [
+      { roomName: "42", aliases: ["Renamed room"] }, { roomName: "Latte" },
+    ] }];
+    assertResolved(normalizeListingInternalName("LL - Renamed room & Latte 1", { inventory }), {
+      propertySlug: "ll", roomNumbers: ["42", "Latte"], driftType: "composite",
+    });
+    assertError(normalizeListingInternalName("LL - Mocha", { inventory }), "ROOM_NOT_IN_SOT");
+  });
+
+  it("refuses duplicate live room names and aliases", () => {
+    const inventory = [{ slug: "ll", parserPrefix: "LL", rooms: [
+      { roomName: "42", aliases: ["Suite"] }, { roomName: "43", aliases: ["suite"] },
+    ] }];
+    assertError(normalizeListingInternalName("LL - Suite", { inventory }), "AMBIGUOUS_LISTING_MATCH");
+  });
   // ---- S1: exact matches ------------------------------------------------
 
   it("MH - 01 -> exact resolution", () => {
@@ -57,6 +73,15 @@ describe("normalizeListingInternalName", () => {
     assertResolved(result, {
       propertySlug: "mh",
       roomNumbers: ["01"],
+      driftType: "exact",
+    });
+  });
+
+  it("LL - Mocha -> exact resolution", () => {
+    const result = normalizeListingInternalName(internalName("LL", "Mocha"));
+    assertResolved(result, {
+      propertySlug: "ll",
+      roomNumbers: ["Mocha"],
       driftType: "exact",
     });
   });
@@ -83,14 +108,14 @@ describe("normalizeListingInternalName", () => {
     });
   });
 
-  it("TheO - B 20.12A Main -> within_building drift (S3 surplus)", () => {
-    // SURPLUS_ROOM_SPECS maps theo/B20.12A Main -> theo/B20.12A
+  it("TheO - B 20.12A Main -> ROOM_NOT_IN_SOT after retiring B20.12A", () => {
     const result = normalizeListingInternalName("TheO - B 20.12A Main");
-    assertResolved(result, {
-      propertySlug: "theo",
-      roomNumbers: ["B20.12A"],
-      driftType: "within_building",
-    });
+    assertError(result, "ROOM_NOT_IN_SOT");
+  });
+
+  it("Ruby - Ruby 1 / TheO - A21.12A -> ROOM_NOT_IN_SOT after retirement", () => {
+    assertError(normalizeListingInternalName("Ruby - Ruby 1"), "ROOM_NOT_IN_SOT");
+    assertError(normalizeListingInternalName("TheO - A21.12A"), "ROOM_NOT_IN_SOT");
   });
 
   it("TA - The Alley 1 -> within_building drift (S3 surplus)", () => {

@@ -45,6 +45,16 @@ export function createOperatorBrowserApprovalRouter(prisma: PrismaClient) {
 
 // These are proposals only. No backend route executes browser actions.
 export function registerBrowserApprovalRoutes(router: Router, prisma: PrismaClient, operator = false) {
+  if (operator) router.get("/browser-approvals", requireIngestOperatorSession, async (_req, res, next) => {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      const rows = await prisma.browser_approvals.findMany({
+        orderBy: { created_at: "desc" }, take: 100,
+        select: { id: true, source_account: true, listing_id: true, status: true, created_at: true, proposal: true },
+      });
+      res.json({ approvals: rows });
+    } catch (error) { next(error); }
+  });
   router.get("/browser-approvals", requireSyncScope("browser-approvals:read"), requireSyncAccount, async (_req, res, next) => {
     try {
       const listings = await prisma.channel_listings.findMany({
@@ -109,13 +119,28 @@ export function registerBrowserApprovalRoutes(router: Router, prisma: PrismaClie
   };
   router.post("/browser-approvals", operator ? requireIngestOperatorSession : requireSyncScope("browser-approvals:write"), operator ? operatorAccount : requireSyncAccount, async (req, res, next) => {
     const { listingId, section, profile } = req.body ?? {};
-    const fields: Record<string, string> = { title: "titleSection", guests: "maxGuests", description: "descriptions", amenities: "amenities" };
+    const fields: Record<string, string> = {
+      title: "titleSection",
+      guests: "maxGuests",
+      description: "descriptions",
+      amenities: "amenities",
+      "arrival-directions": "arrivalGuide",
+      "arrival-house-manual": "arrivalGuide",
+      "arrival-checkin-out": "arrivalGuide",
+    };
     if (typeof listingId !== "string" || !/^\d{5,}$/.test(listingId) || typeof section !== "string" || !Object.hasOwn(fields, section)
       || !profile || typeof profile !== "object" || Array.isArray(profile)) {
       res.status(400).json({ error: "INVALID_BROWSER_APPROVAL" }); return;
     }
     const value: unknown = profile[fields[section]];
+    const arrivalFieldMap: Record<string, string> = {
+      "arrival-directions": "directions",
+      "arrival-house-manual": "houseManual",
+      "arrival-checkin-out": "checkoutTime",
+    };
+    const arrivalField = arrivalFieldMap[section];
     const textFields = section === "title" ? ["mainTitle", "internalName"]
+      : arrivalField ? [arrivalField]
       : ["listingDescription", "yourProperty", "guestAccess", "interactionWithGuests", "otherDetailsToNote"];
     const valid = section === "guests" ? Number.isInteger(value) && Number(value) >= 1
       : section === "amenities" ? Array.isArray(value) && value.length > 0 && value.every(v => typeof v === "string" && v.trim())

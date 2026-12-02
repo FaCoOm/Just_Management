@@ -23,11 +23,10 @@ Fill the **Room # / Name** column for each branch. Every row is pre-assigned its
 | Garlic | 2 | Standard |  |
 | Pepper | 2 | Standard |  |
 
-### [Mujo 19 (Nguyễn Trãi)](https://app.notion.com/p/Mujo-19-Nguy-n-Tr-i-d2b3ff7232d047e39296de837f95a35e?pvs=21) · 7 rooms
+### [Mujo 19 (Nguyễn Trãi)](https://app.notion.com/p/Mujo-19-Nguy-n-Tr-i-d2b3ff7232d047e39296de837f95a35e?pvs=21) · 6 rooms
 
 | Room # / Name | Code | Type | Notes |
 | --- | --- | --- | --- |
-| Ruby 1 | 2 | Standard |  |
 | Ruby 2 | 2 | Standard |  |
 | Ruby 4 | 2 | Standard |  |
 | Ruby 6 | 2 | Standard |  |
@@ -48,7 +47,7 @@ Fill the **Room # / Name** column for each branch. Every row is pre-assigned its
 | 304 | 3 | Double Beds |  |
 | 404 | 3 | Double Beds |  |
 
-### [Mujo — Latte Lounge](https://app.notion.com/p/Mujo-Latte-Lounge-600b7fd490cd42659e3e07ba7ddae467?pvs=21) · 8 rooms
+### [Mujo — Latte Lounge](https://app.notion.com/p/Mujo-Latte-Lounge-600b7fd490cd42659e3e07ba7ddae467?pvs=21) · 9 rooms
 
 | Room # / Name | Code | Type | Notes |
 | --- | --- | --- | --- |
@@ -60,6 +59,7 @@ Fill the **Room # / Name** column for each branch. Every row is pre-assigned its
 | Coffee 3 | 5 | Double Room (Balcony) |  |
 | Milk 3 | 5 | Double Room (Balcony) |  |
 | Latte | 6 | Double Room (Bathtub) |  |
+| Mocha | 9 | Mocha | maxOccupancy: 2, otaName: Airbnb (title dynamically synced from mapped OTAs) |
 
 ### [Mujo — The Alley](https://app.notion.com/p/Mujo-The-Alley-1591693e84e24743b35ab65745489389?pvs=21) · 4 rooms
 
@@ -77,15 +77,13 @@ Fill the **Room # / Name** column for each branch. Every row is pre-assigned its
 | C 8.05 | 8 | Luxury Apartment |  |
 | C 12.02 | 8 | Luxury Apartment |  |
 
-### [Mujo — The Opera](https://app.notion.com/p/Mujo-The-Opera-cc0673be77ad4fc499db6c1c9d734644?pvs=21) · 5 rooms
+### [Mujo — The Opera](https://app.notion.com/p/Mujo-The-Opera-cc0673be77ad4fc499db6c1c9d734644?pvs=21) · 3 rooms
 
 | Room # / Name | Code | Type | Notes |
 | --- | --- | --- | --- |
 | B9.08 | 8 | Luxury Apartment |  |
 | B15.12A | 8 | Luxury Apartment |  |
 | B16.09 | 8 | Luxury Apartment |  |
-| B20.12A | 8 | Luxury Apartment |  |
-| A21.12A | 8 | Luxury Apartment |  |
 
 ---
 

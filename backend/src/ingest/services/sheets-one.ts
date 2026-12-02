@@ -51,7 +51,7 @@ export async function processGoogleSheetsSync(
       return processListingSync(csvBuffer, "text/csv", sourceAccount, isDryRun, "google-sheets");
     }
 
-    return processReservationSync(csvBuffer, "text/csv", sourceAccount, isDryRun, "google-sheets", { replaceMode: true });
+    return processReservationSync(csvBuffer, "text/csv", sourceAccount, isDryRun, "google-sheets");
   } catch (error) {
     return createEmptyIngestSummary(targetKind, isDryRun, [
       {

@@ -50,6 +50,13 @@ beforeAll(async () => {
 afterAll(async () => { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); });
 
 describe("sync boundary and operations", () => {
+  it("reports only the authenticated credential's scopes without exposing keys", async () => {
+    const response = await fetch(`${base}/api/sync/v1/status`, { headers: { "X-Sync-Api-Key": key } });
+    const body = await response.json();
+    expect(body).toEqual({ ok: true, schemaVersion: 1, scopes: config.credentials[0].scopes });
+    expect(JSON.stringify(body)).not.toContain(key);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+  });
   it("pins CORS and rejects unauthenticated access", async () => {
     const preflight = await fetch(`${base}/api/sync/v1/ingest/listings`, { method: "OPTIONS", headers: { Origin: origin, "Access-Control-Request-Method": "POST" } });
     expect(preflight.status).toBe(204);

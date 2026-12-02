@@ -19,7 +19,7 @@ const db = {
   browser_approvals: {
     count: vi.fn(async ({ where }) => approvals.filter(row => row.source_account === where.source_account && row.listing_id === where.listing_id && where.status.in.includes(row.status)).length),
     create: vi.fn(async ({ data }) => { approvals.push({ ...data, status: 'pending', claim_hash: null }); }),
-    findMany: vi.fn(async ({ where }) => approvals.filter(row => row.source_account === where.source_account && where.status.in.includes(row.status))),
+    findMany: vi.fn(async ({ where }) => where ? approvals.filter(row => row.source_account === where.source_account && where.status.in.includes(row.status)) : approvals.map(({ claim_hash: _claimHash, ...row }) => ({ ...row, created_at: new Date() }))),
     updateMany: vi.fn(async ({ where, data }) => { const row = approvals.find(item => Object.entries(where).every(([key, value]) => item[key as keyof typeof item] === value)); if (!row) return { count: 0 }; Object.assign(row, data); return { count: 1 }; }),
     findFirst: vi.fn(async ({ where }) => approvals.find(item => Object.entries(where).every(([key, value]) => item[key as keyof typeof item] === value)) ?? null),
   },
@@ -87,6 +87,23 @@ it('requires a signed operator session and same origin for Management UI proposa
   } finally {
     if (original === undefined) delete process.env.ONE_SESSION_SECRET; else process.env.ONE_SESSION_SECRET = original;
   }
+});
+
+it('requires an operator session to inspect approval status and excludes claim tokens', async () => {
+  const endpoint = base.replace('/api/sync/v1', '/api/operator');
+  const original = process.env.ONE_SESSION_SECRET;
+  process.env.ONE_SESSION_SECRET = 'approval-test-secret';
+  try {
+    expect((await fetch(endpoint)).status).toBe(401);
+    const expires = String(Date.now() + 60000);
+    const signature = createHmac('sha256', process.env.ONE_SESSION_SECRET).update(expires).digest('base64url');
+    const response = await fetch(endpoint, { headers: { Cookie: `one_operator_session=${expires}.${signature}` } });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    const result = await response.text();
+    expect(result).not.toContain('claim_hash');
+    expect(JSON.parse(result).approvals).toEqual(expect.arrayContaining([expect.objectContaining({ status: 'pending' })]));
+  } finally { if (original === undefined) delete process.env.ONE_SESSION_SECRET; else process.env.ONE_SESSION_SECRET = original; }
 });
 
 it('bounds request bytes and stored request count without dropping existing metadata', async () => {
@@ -199,5 +216,37 @@ it('enforces account-wide 500-item and 512KB capacity on POST without deadlockin
   } finally {
     approvals.splice(0, approvals.length, ...existing);
     listing.source_metadata = savedMetadata;
+  }
+});
+
+it('accepts non-sensitive arrival-guide proposals and rejects sensitive or mixed arrival fields', async () => {
+  for (const [section, payload] of [
+    ['arrival-directions', { directions: 'Turn right after the bridge.' }],
+    ['arrival-house-manual', { houseManual: 'Quiet hours start at 22:00.' }],
+    ['arrival-checkin-out', { checkoutTime: '11:00' }],
+  ] as const) {
+    const resp = await fetch(base, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ sourceAccount: 'account', listingId: '12345', section, profile: { arrivalGuide: payload } }),
+    });
+    expect(resp.status).toBe(201);
+    const body = await resp.json();
+    expect(body.request).toMatchObject({ section, profile: { arrivalGuide: payload } });
+  }
+
+  for (const bad of [
+    { section: 'arrival-wifi', profile: { arrivalGuide: { wifiSsid: 'Net' } } },
+    { section: 'arrival-directions', profile: { arrivalGuide: { directions: 'Ok', wifiPass: 'secret' } } },
+    { section: 'arrival-directions', profile: { arrivalGuide: { houseManual: 'Wrong key' } } },
+    { section: 'arrival-house-manual', profile: { arrivalGuide: { houseManual: '   ' } } },
+    { section: 'arrival-checkin-out', profile: { arrivalGuide: { checkoutTime: 'wifiPass: secret' } } },
+  ]) {
+    const resp = await fetch(base, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ sourceAccount: 'account', listingId: '12345', ...bad }),
+    });
+    expect(resp.status).toBe(400);
   }
 });

@@ -11,7 +11,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { useRoomsPageData, useUpdateRoomStatus } from "@/hooks/use-page-data";
+import { useRoomsPageData, useUpdateRoomStatus, useBulkUpdateRoomStatus } from "@/hooks/use-page-data";
 import { useVietnamClock } from "@/hooks/use-vietnam-clock";
 import { deriveRoomDisplayStatus } from "@/lib/room-status";
 import { roomStatusConfig } from "@/lib/room-status-config";
@@ -20,6 +20,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { BedDouble, Layers, Settings2 } from "lucide-react";
 import { toast } from "sonner";
 import type { RoomStatus, Room } from "@/types/database";
+import { InventoryManagement } from "./inventory-management";
 
 type RoomWithStatus = Room & { status: RoomStatus };
 
@@ -44,6 +45,10 @@ export function RoomsPage() {
   const [typeFilter, setTypeFilter] = useState("all");
   const [chooserRoom, setChooserRoom] = useState<RoomWithStatus | null>(null);
   const updateRoomStatus = useUpdateRoomStatus();
+  const bulkUpdate = useBulkUpdateRoomStatus();
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [bulkStatus, setBulkStatus] = useState<RoomStatus | "">("");
 
   if (loading) {
     return (
@@ -96,6 +101,7 @@ export function RoomsPage() {
       <RoomsHeader />
       <div className="flex-1 overflow-y-auto">
         <div className="space-y-4 p-4">
+          <InventoryManagement mode="rooms" properties={properties} />
           {/* KPI strip */}
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
             <Card className="gap-3 py-4">
@@ -223,6 +229,23 @@ export function RoomsPage() {
           </div>
 
           {/* Floor plans per property */}
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="outline" size="sm" disabled={bulkUpdate.isPending} onClick={() => { setSelectionMode(!selectionMode); setSelected([]); }}> {selectionMode ? "Cancel selection" : "Select rooms"} </Button>
+            {selectionMode && <>
+              <span aria-live="polite">{selected.length} selected (maximum 100)</span>
+              <Select value={bulkStatus} onValueChange={(value) => setBulkStatus(value as RoomStatus)}>
+                <SelectTrigger className="w-44"><SelectValue placeholder="Choose status" /></SelectTrigger>
+                <SelectContent>{Object.entries(roomStatusConfig).map(([status, config]) => <SelectItem key={status} value={status}>{config.label}</SelectItem>)}</SelectContent>
+              </Select>
+              <Button size="sm" disabled={!selected.length || !bulkStatus || bulkUpdate.isPending} onClick={() => {
+                if (!bulkStatus) return;
+                bulkUpdate.mutate({ roomIds: selected, status: bulkStatus }, {
+                  onSuccess: () => { setSelected([]); setSelectionMode(false); toast.success("Room statuses updated."); },
+                  onError: error => toast.error(error.message),
+                });
+              }}>Apply status</Button>
+            </>}
+          </div>
           {grouped.map(({ property, floors, propRooms }) => (
             <Card key={property.id}>
               <CardHeader className="pb-3">
@@ -267,10 +290,12 @@ export function RoomsPage() {
                             <button
                               type="button"
                               key={room.id}
+                              aria-pressed={selectionMode ? selected.includes(room.id) : undefined}
+                              disabled={bulkUpdate.isPending}
                               aria-label={`${room.room_name} room ${room.room_number} ${room.status}${currentGuest ? ` ${currentGuest.guest_name}` : ""}`}
                               title={`${room.room_name} — ${room.status}${currentGuest ? ` — ${currentGuest.guest_name}` : ""}`}
-                              className={`group relative flex flex-col items-center justify-center rounded-md border p-2.5 text-center cursor-pointer hover:shadow-sm transition-shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ${config.card} bg-card`}
-                              onClick={() => setChooserRoom(room)}
+                              className={`group relative flex flex-col items-center justify-center rounded-md border p-2.5 text-center cursor-pointer hover:shadow-sm transition-shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ${selected.includes(room.id) ? "ring-2 ring-primary" : ""} ${config.card} bg-card`}
+                              onClick={() => { if (!selectionMode) { setChooserRoom(room); return; } setSelected(previous => previous.includes(room.id) ? previous.filter(id => id !== room.id) : previous.length < 100 ? [...previous, room.id] : previous); }}
                             >
                               <div
                                 className={`mb-1 h-1.5 w-1.5 rounded-full ${config.dot}`}

@@ -1,27 +1,21 @@
 /**
  * Rooms Source-of-Truth seed.
  *
- * Idempotent. Reads `backend/src/lib/rooms-source-of-truth.ts` and brings
- * the database into alignment with the 45-room canonical inventory.
+ * Read-only comparison against `backend/src/lib/rooms-source-of-truth.ts`.
  *
  * SAFETY MODEL:
- * - Default mode (`--apply`) only upserts SoT properties + rooms; never
- *   deletes anything. Legacy non-SoT properties remain in the database
- *   until explicitly archived in a future migration.
+ * - `--apply` is disabled: room inventory mutations belong to the operator APIs.
  * - `--check` runs a read-only verification and exits non-zero if the DB
  *   does not match the SoT.
- * - Refuses to mutate Azure-hosted databases unless the env-var
- *   `JM_ROOMS_SOT_AZURE_OK=1` is set. This is an explicit kill-switch the
- *   user must opt into for production runs.
  *
  * Run:
  *   npm --prefix backend run seed:rooms-sot          # equivalent to --check
- *   npm --prefix backend run seed:rooms-sot -- --apply
- *   JM_ROOMS_SOT_AZURE_OK=1 npm --prefix backend run seed:rooms-sot -- --apply  # production
+ *   npm --prefix backend run seed:rooms-sot -- --check --strict
  */
 
 import process from "node:process";
-import { PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
+import { lockDynamicTitleMutation } from "../src/lib/dynamic-room-titles";
 import {
   ROOMS_SOT_TOTAL,
   ROOMS_SOURCE_OF_TRUTH,
@@ -50,7 +44,7 @@ interface RoomDelta {
   roomNumber: string;
   before: { id: string; room_name: string; room_type: string } | null;
   after: { room_name: string; room_type: string };
-  action: "create" | "update" | "noop";
+  action: "create" | "update" | "noop" | "archived_only";
 }
 
 interface StrictDeletionProperty {
@@ -77,6 +71,7 @@ type StrictDeletionBlockerTable =
   | "maintenance_issues"
   | "guest_requests"
   | "guests"
+  | "stay_registrations"
   | "reservations.primary_room_id";
 
 interface StrictDeletionBlocker {
@@ -91,6 +86,7 @@ interface StrictDeletionPreflight {
 
 function parseOptions(argv: string[]): RunOptions {
   const apply = argv.includes("--apply");
+  if (apply && argv.includes("--check")) throw new Error("Choose either --check or --apply, not both.");
   const check = argv.includes("--check") || !apply;
   const strictMode = argv.includes("--strict");
   return { apply, check, strictMode };
@@ -130,14 +126,14 @@ async function planPropertyDeltas(): Promise<PropertyDelta[]> {
   });
 }
 
-async function applyProperty(sot: SoTProperty): Promise<{ id: string }> {
+export async function applyProperty(sot: SoTProperty): Promise<{ id: string }> {
   const result = await prisma.properties.upsert({
     where: { slug: sot.slug },
-    update: { name: sot.name, total_rooms: sot.rooms.length },
+    update: {},
     create: {
       slug: sot.slug,
       name: sot.name,
-      total_rooms: sot.rooms.length,
+      total_rooms: 0,
       status: "active",
     },
     select: { id: true },
@@ -145,12 +141,13 @@ async function applyProperty(sot: SoTProperty): Promise<{ id: string }> {
   return result;
 }
 
-async function planRoomDeltasForProperty(propertyId: string, sot: SoTProperty): Promise<RoomDelta[]> {
+export async function planRoomDeltasForProperty(propertyId: string, sot: SoTProperty): Promise<RoomDelta[]> {
   const existing = await prisma.rooms.findMany({
     where: { property_id: propertyId },
-    select: { id: true, room_number: true, room_name: true, room_type: true },
+    select: { id: true, room_number: true, room_name: true, room_type: true, is_active: true },
   });
-  const byNumber = new Map(existing.map((r) => [r.room_number, r]));
+  const byNumber = new Map(existing.filter(r => r.is_active).map((r) => [r.room_number, r]));
+  const archivedNumbers = new Set(existing.filter(r => !r.is_active).map(r => r.room_number));
   return sot.rooms.map((sotRoom) => {
     const type = resolveRoomType(sotRoom.code);
     const before = byNumber.get(sotRoom.roomName) ?? null;
@@ -159,6 +156,8 @@ async function planRoomDeltasForProperty(propertyId: string, sot: SoTProperty): 
     if (before) {
       const matches = before.room_name === after.room_name && before.room_type === after.room_type;
       action = matches ? "noop" : "update";
+    } else if (archivedNumbers.has(sotRoom.roomName)) {
+      action = "archived_only";
     }
     return {
       propertySlug: sot.slug,
@@ -170,33 +169,34 @@ async function planRoomDeltasForProperty(propertyId: string, sot: SoTProperty): 
   });
 }
 
-async function applyRoom(propertyId: string, sotRoom: SoTRoom): Promise<void> {
-  const type = resolveRoomType(sotRoom.code);
-  const existing = await prisma.rooms.findFirst({
+export async function applyRoom(propertyId: string, sotRoom: SoTRoom): Promise<"created" | "existing" | "archived_only"> {
+  return prisma.$transaction(async tx => {
+  await lockDynamicTitleMutation(tx);
+  const existing = await tx.rooms.findFirst({
     where: { property_id: propertyId, room_number: sotRoom.roomName },
     select: { id: true },
   });
   if (existing) {
-    await prisma.rooms.update({
-      where: { id: existing.id },
-      data: {
-        room_name: buildRoomName(sotRoom),
-        room_type: type.title,
-      },
-    });
+    const active = await tx.rooms.findFirst({ where: { property_id: propertyId, room_number: sotRoom.roomName, is_active: true }, select: { id: true } });
+    return active ? "existing" : "archived_only";
   } else {
-    await prisma.rooms.create({
+    const catalogType = await tx.room_types.findUnique({ where: { code: sotRoom.code } });
+    if (!catalogType?.is_active) throw new Error(`Active room type ${sotRoom.code} is required for seed`);
+    await tx.rooms.create({
       data: {
         property_id: propertyId,
         room_number: sotRoom.roomName,
         room_name: buildRoomName(sotRoom),
-        room_type: type.title,
+        room_type: catalogType.title,
+        room_type_id: catalogType.id,
         status: "Vacant",
         floor: 1,
         passcode: "",
       },
     });
+    return "created";
   }
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
 }
 
 async function planStrictDeletions(): Promise<StrictDeletionPlan> {
@@ -247,20 +247,21 @@ async function planStrictDeletions(): Promise<StrictDeletionPlan> {
   return { propertiesToDelete, roomsToDelete };
 }
 
-async function preflightStrictDeletions(plan: StrictDeletionPlan): Promise<StrictDeletionPreflight> {
+export async function preflightStrictDeletions(plan: StrictDeletionPlan, db: Prisma.TransactionClient = prisma): Promise<StrictDeletionPreflight> {
   if (plan.roomsToDelete.length === 0) {
     return { blocked: false, blockers: [] };
   }
 
   const roomIds = plan.roomsToDelete.map((room) => room.id);
-  const [listingRoomMappings, reservationRoomAllocations, maintenanceIssues, guestRequests, guests, reservations] =
+  const [listingRoomMappings, reservationRoomAllocations, maintenanceIssues, guestRequests, guests, reservations, stayRegistrations] =
     await Promise.all([
-      prisma.listing_room_mappings.count({ where: { room_id: { in: roomIds } } }),
-      prisma.reservation_room_allocations.count({ where: { room_id: { in: roomIds } } }),
-      prisma.maintenance_issues.count({ where: { room_id: { in: roomIds } } }),
-      prisma.guest_requests.count({ where: { room_id: { in: roomIds } } }),
-      prisma.guests.count({ where: { room_id: { in: roomIds } } }),
-      prisma.reservations.count({ where: { primary_room_id: { in: roomIds } } }),
+      db.listing_room_mappings.count({ where: { room_id: { in: roomIds } } }),
+      db.reservation_room_allocations.count({ where: { room_id: { in: roomIds } } }),
+      db.maintenance_issues.count({ where: { room_id: { in: roomIds } } }),
+      db.guest_requests.count({ where: { room_id: { in: roomIds } } }),
+      db.guests.count({ where: { room_id: { in: roomIds } } }),
+      db.reservations.count({ where: { primary_room_id: { in: roomIds } } }),
+      db.stay_registrations.count({ where: { room_id: { in: roomIds } } }),
     ]);
 
   const blockers = [
@@ -270,6 +271,7 @@ async function preflightStrictDeletions(plan: StrictDeletionPlan): Promise<Stric
     { table: "guest_requests", count: guestRequests },
     { table: "guests", count: guests },
     { table: "reservations.primary_room_id", count: reservations },
+    { table: "stay_registrations", count: stayRegistrations },
   ] satisfies StrictDeletionBlocker[];
 
   return {
@@ -296,12 +298,12 @@ function printPropertyPlan(deltas: PropertyDelta[]): void {
 }
 
 function printRoomPlan(slug: string, deltas: RoomDelta[]): void {
-  const counts = { create: 0, update: 0, noop: 0 };
+  const counts = { create: 0, update: 0, noop: 0, archived_only: 0 };
   for (const d of deltas) {
     counts[d.action]++;
   }
   console.log(
-    `  [${slug}] ${deltas.length} rooms (create=${counts.create} update=${counts.update} ok=${counts.noop})`,
+    `  [${slug}] ${deltas.length} rooms (create=${counts.create} update=${counts.update} ok=${counts.noop} archived_only=${counts.archived_only})`,
   );
   for (const d of deltas) {
     if (d.action === "create") {
@@ -310,10 +312,12 @@ function printRoomPlan(slug: string, deltas: RoomDelta[]): void {
       );
     } else if (d.action === "update") {
       console.log(
-        `      UPDATE  number="${d.roomNumber}"  ` +
+        `      DRIFT   number="${d.roomNumber}" (existing room preserved)  ` +
           `type="${d.before?.room_type}" -> "${d.after.room_type}"  ` +
           `name="${d.before?.room_name}" -> "${d.after.room_name}"`,
       );
+    } else if (d.action === "archived_only") {
+      console.log(`      SKIP    number="${d.roomNumber}"  archived-only; active room not created`);
     }
   }
 }
@@ -351,6 +355,9 @@ function printStrictPreflight(preflight: StrictDeletionPreflight): void {
 
 async function main(): Promise<void> {
   const opts = parseOptions(process.argv.slice(2));
+  if (opts.apply) {
+    throw new Error("Room mutations refused: maintenance is read-only; use the room inventory operator APIs. No changes were made.");
+  }
   console.log("Rooms Source-of-Truth seed");
   console.log(`  Mode: ${opts.apply ? "APPLY" : "CHECK"}${opts.strictMode ? " + STRICT" : ""}`);
   console.log(`  Total rooms expected: ${ROOMS_SOT_TOTAL}`);
@@ -376,6 +383,7 @@ async function main(): Promise<void> {
   let totalCreate = 0;
   let totalUpdate = 0;
   let totalNoop = 0;
+  let totalArchivedOnly = 0;
   for (const sot of ROOMS_SOURCE_OF_TRUTH) {
     const property = await prisma.properties.findUnique({ where: { slug: sot.slug } });
     if (!property) {
@@ -387,15 +395,20 @@ async function main(): Promise<void> {
     totalCreate += roomDeltas.filter((r) => r.action === "create").length;
     totalUpdate += roomDeltas.filter((r) => r.action === "update").length;
     totalNoop += roomDeltas.filter((r) => r.action === "noop").length;
+    totalArchivedOnly += roomDeltas.filter((r) => r.action === "archived_only").length;
 
     if (opts.apply) {
       for (const sotRoom of sot.rooms) {
-        await applyRoom(property.id, sotRoom);
+        const result = await applyRoom(property.id, sotRoom);
+        if (result === "archived_only") {
+          console.warn(`  [${sot.slug}] SKIP ${sotRoom.roomName}: archived-only identity; active room not created`);
+          process.exitCode = 1;
+        }
       }
     }
   }
 
-  console.log(`\nRoom plan totals: create=${totalCreate} update=${totalUpdate} ok=${totalNoop}`);
+  console.log(`\nRoom plan totals: create=${totalCreate} update=${totalUpdate} ok=${totalNoop} archived_only=${totalArchivedOnly}`);
 
   let strictDeletionPlan: StrictDeletionPlan | null = null;
   let strictPreflight: StrictDeletionPreflight | null = null;
@@ -418,19 +431,24 @@ async function main(): Promise<void> {
         process.exit(1);
       }
 
-      await prisma.$transaction([
-        prisma.rooms.deleteMany({ where: { id: { in: strictDeletionPlan.roomsToDelete.map((room) => room.id) } } }),
-        prisma.properties.deleteMany({
-          where: { id: { in: strictDeletionPlan.propertiesToDelete.map((property) => property.id) } },
-        }),
-      ]);
+      const plan = strictDeletionPlan;
+      await prisma.$transaction(async tx => {
+        await lockDynamicTitleMutation(tx);
+        await tx.$executeRaw`LOCK TABLE guest_requests, stay_registrations IN SHARE ROW EXCLUSIVE MODE`;
+        const ids = plan.roomsToDelete.map(room => room.id).sort();
+        if (ids.length) await tx.$queryRaw`SELECT id FROM rooms WHERE id IN (${Prisma.join(ids.map(id => Prisma.sql`${id}::uuid`))}) ORDER BY id FOR UPDATE`;
+        const current = await preflightStrictDeletions(plan, tx);
+        if (current.blocked) throw new Error(`Strict delete blocked: ${current.blockers.map(b => `${b.table}=${b.count}`).join(", ")}`);
+        await tx.rooms.deleteMany({ where: { id: { in: ids } } });
+        await tx.properties.deleteMany({ where: { id: { in: plan.propertiesToDelete.map(property => property.id) } } });
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
     }
 
     console.log("\nApplied. Verifying post-state...");
   } else {
-    console.log("\nCHECK mode complete. Re-run with --apply to write changes.");
+    console.log("\nCHECK mode complete. Apply is disabled; use the room inventory operator APIs for changes.");
     if (
-      totalCreate + totalUpdate > 0 ||
+      totalCreate + totalUpdate + totalArchivedOnly > 0 ||
       (strictDeletionPlan !== null &&
         (strictDeletionPlan.propertiesToDelete.length > 0 || strictDeletionPlan.roomsToDelete.length > 0))
     ) {
@@ -448,22 +466,25 @@ async function main(): Promise<void> {
         process.exitCode = 1;
         continue;
       }
-      const count = await prisma.rooms.count({ where: { property_id: property.id } });
+      const count = await prisma.rooms.count({ where: { property_id: property.id, is_active: true } });
       if (count !== sot.rooms.length) {
         console.error(
-          `  ${sot.slug}: expected ${sot.rooms.length} rooms, found ${count} (excess rows from legacy ingestion not touched)`,
+          `  ${sot.slug}: expected ${sot.rooms.length} active rooms, found ${count} (operator inventory preserved)`,
         );
+        process.exitCode = 1;
       }
-      actualTotal += sot.rooms.length;
+      actualTotal += count;
     }
-    console.log(`\nSoT inventory size: ${actualTotal} rooms across ${ROOMS_SOURCE_OF_TRUTH.length} properties.`);
+    console.log(`\nActive inventory: ${actualTotal} rooms across ${ROOMS_SOURCE_OF_TRUTH.length} properties.`);
   }
 }
 
-main()
-  .then(() => prisma.$disconnect())
-  .catch((err) => {
-    console.error("seed-rooms-sot failed:", err);
-    process.exitCode = 1;
-    return prisma.$disconnect();
-  });
+if (require.main === module) {
+  main()
+    .then(() => prisma.$disconnect())
+    .catch((err) => {
+      console.error("seed-rooms-sot failed:", err);
+      process.exitCode = 1;
+      return prisma.$disconnect();
+    });
+}

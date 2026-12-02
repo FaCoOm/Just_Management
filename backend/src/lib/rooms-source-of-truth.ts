@@ -1,7 +1,7 @@
 /**
  * Rooms Source of Truth (SoT)
  *
- * 45 canonical rooms across 8 Mujo properties. Sourced from
+ * 43 canonical rooms across 8 Mujo properties. Sourced from
  * `docs/database_design/Room Types.md` and the Notion Room Standards
  * data source (`480a2381-4334-4119-8b8a-e0b7456d26e5`).
  *
@@ -116,6 +116,13 @@ export const ROOM_TYPE_CATALOG = {
     maxOccupancy: 4,
     otaName: "Two-Bedroom Luxury Apartment",
   },
+  "9": {
+    family: "Mocha",
+    title: "Mocha", // Fallback; dynamically synced from mapped/linking OTA listing title
+    maxOccupancy: 2,
+    otaName: "Airbnb",
+    dynamicTitleFromOta: true,
+  },
 } as const;
 
 export const ROOMS_SOURCE_OF_TRUTH: SoTProperty[] = [
@@ -149,7 +156,6 @@ export const ROOMS_SOURCE_OF_TRUTH: SoTProperty[] = [
     name: "Mujo 19 (Nguy\u1ec5n Tr\u00e3i)",
     parserPrefix: "Ruby",
     rooms: [
-      { roomName: "Ruby 1", code: "2" },
       { roomName: "Ruby 2", code: "2" },
       { roomName: "Ruby 4", code: "2" },
       { roomName: "Ruby 6", code: "2" },
@@ -186,6 +192,7 @@ export const ROOMS_SOURCE_OF_TRUTH: SoTProperty[] = [
       { roomName: "Coffee 3", code: "5" },
       { roomName: "Milk 3", code: "5" },
       { roomName: "Latte", code: "6" },
+      { roomName: "Mocha", code: "9" },
     ],
   },
   {
@@ -216,8 +223,6 @@ export const ROOMS_SOURCE_OF_TRUTH: SoTProperty[] = [
       { roomName: "B9.08", code: "8" },
       { roomName: "B15.12A", code: "8" },
       { roomName: "B16.09", code: "8" },
-      { roomName: "B20.12A", code: "8" },
-      { roomName: "A21.12A", code: "8" },
     ],
   },
 ];
@@ -228,8 +233,8 @@ export const ROOMS_SOT_TOTAL = ROOMS_SOURCE_OF_TRUTH.reduce(
   0,
 );
 
-/** Compile-time guard: total must remain 45 unless the user authorises a change. */
-const _expectedTotal: 45 = ROOMS_SOT_TOTAL as 45;
+/** Compile-time guard: total must remain 43 unless the user authorises a change. */
+const _expectedTotal: 43 = ROOMS_SOT_TOTAL as 43;
 void _expectedTotal;
 
 /**

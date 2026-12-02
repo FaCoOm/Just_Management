@@ -1,7 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import express, { type RequestHandler } from "express";
 
-export const SYNC_SCOPES = ["ingest:listings", "ingest:reservations", "operations:read", "rooms:sensitive", "guest-requests:write", "browser-approvals:read", "browser-approvals:write"] as const;
+export const SYNC_SCOPES = ["ingest:listings", "ingest:reservations", "ingest:listing-profiles", "profiles:sensitive", "operations:read", "rooms:sensitive", "guest-requests:write", "browser-approvals:read", "browser-approvals:write"] as const;
 export type SyncScope = typeof SYNC_SCOPES[number];
 export type SyncCredential = { key: string; scopes: SyncScope[]; sourceAccounts: string[] };
 export type SyncConfig = { origin: string; credentials: SyncCredential[] };
