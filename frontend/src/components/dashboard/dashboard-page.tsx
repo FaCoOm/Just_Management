@@ -1,9 +1,8 @@
-import { useState } from "react";
+import { Suspense, lazy, useState } from "react";
 
 import { PanelRightClose, PanelRightOpen } from "lucide-react";
 import { DashboardHeader } from "./header";
 import { KpiSummary } from "./kpi-summary";
-import { OccupancyChart } from "./occupancy-chart";
 import { RevenueOverview } from "./revenue-overview";
 import { RecentArrivals } from "./recent-arrivals";
 import { BranchComparison } from "./branch-comparison";
@@ -12,11 +11,17 @@ import { DeparturesDetail } from "./departures-detail";
 import { CheckoutsToday } from "./checkouts-today";
 import { MaintenanceDetail } from "./maintenance-detail";
 import { BookingsPanel } from "./bookings-panel";
-import { RoomCalendarPanel } from "./room-calendar-panel";
 import { useDashboardData } from "@/hooks/use-dashboard-data";
 import { useVietnamClock } from "@/hooks/use-vietnam-clock";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+
+const OccupancyChart = lazy(() =>
+  import("./occupancy-chart").then((mod) => ({ default: mod.OccupancyChart }))
+);
+const RoomCalendarPanel = lazy(() =>
+  import("./room-calendar-panel").then((mod) => ({ default: mod.RoomCalendarPanel }))
+);
 
 type DashboardLayoutMode = "dashboard" | "split";
 
@@ -92,12 +97,14 @@ export function DashboardPage() {
   }
 
   const calendarPanel = (
-    <RoomCalendarPanel
-      properties={properties}
-      rooms={rooms}
-      reservations={reservations}
-      today={today}
-    />
+    <Suspense fallback={<Skeleton className="h-72 rounded-lg" />}>
+      <RoomCalendarPanel
+        properties={properties}
+        rooms={rooms}
+        reservations={reservations}
+        today={today}
+      />
+    </Suspense>
   );
 
   const bookingsPanel = (
@@ -122,7 +129,9 @@ export function DashboardPage() {
     <div className="space-y-4">
       <KpiSummary totals={totals} />
 
-      <OccupancyChart data={occupancySeries} today={today} />
+      <Suspense fallback={<Skeleton className="h-72 rounded-lg" />}>
+        <OccupancyChart data={occupancySeries} today={today} />
+      </Suspense>
 
       {calendarPanel}
 
@@ -190,7 +199,9 @@ export function DashboardPage() {
           <div className="min-h-0 min-w-0 overflow-y-auto">
             <div className="space-y-4">
               <KpiSummary totals={totals} />
-              <OccupancyChart data={occupancySeries} today={today} />
+              <Suspense fallback={<Skeleton className="h-72 rounded-lg" />}>
+                <OccupancyChart data={occupancySeries} today={today} />
+              </Suspense>
               <div className="grid gap-4 [grid-template-columns:repeat(auto-fit,minmax(min(100%,22rem),1fr))]">
                 <RevenueOverview />
                 <RecentArrivals guests={guests} rooms={rooms} />

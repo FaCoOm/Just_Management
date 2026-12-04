@@ -1296,12 +1296,17 @@ app.get("/api/rates", asyncHandler(async (req, res) => {
 // =============================================================================
 
 const distPath = path.resolve(__dirname, "../../dist");
-app.use(express.static(distPath, { index: false, maxAge: "1h" }));
+app.use(
+  "/assets",
+  express.static(path.join(distPath, "assets"), { index: false, maxAge: "1y", immutable: true })
+);
+app.use(express.static(distPath, { index: false, maxAge: "1d" }));
 app.get("*", (req, res, next) => {
   if (req.path.startsWith("/api/") || req.path === "/health") {
     next();
     return;
   }
+  res.setHeader("Cache-Control", "no-cache");
   res.sendFile(path.join(distPath, "index.html"), (err) => {
     if (err) next(err);
   });
