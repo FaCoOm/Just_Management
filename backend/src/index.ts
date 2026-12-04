@@ -40,6 +40,7 @@ import { registerFolioRoutes } from "./routes/folios";
 import { createDiningEvent } from "./services/dining-event-service";
 import { createStaff } from "./services/staff-service";
 import { lockActiveReservationRoom } from "./services/reservation-room";
+import { createPrivateApiBoundary } from "./operator-auth";
 
 const app = express();
 
@@ -142,7 +143,11 @@ app.use(
   })
 );
 app.use(compression() as unknown as express.RequestHandler);
-app.use(express.json({ limit: "1mb" }));
+app.use((req, res, next) => {
+  if (req.method === "POST" && req.path === "/api/one/webhook") { next(); return; }
+  express.json({ limit: "1mb" })(req, res, next);
+});
+app.use("/api", createPrivateApiBoundary());
 app.use("/api", createOtaOperatorRouter(prisma, isAllowedOrigin));
 app.use("/api", createOtaProfilesRouter(prisma, isAllowedOrigin));
 app.use("/api/inventory", createInventoryOperatorRouter(prisma, isAllowedOrigin));

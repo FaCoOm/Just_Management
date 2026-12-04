@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import type { IngestSummaryResponse } from "@/hooks/use-pipeline-status";
+import { setAccessTokenGetter } from "@/lib/repositories/rest-repositories";
 import {
   SummaryPanel,
   parseIngestSummaryResponse,
@@ -9,6 +10,8 @@ import {
 } from "./integrations-page";
 
 afterEach(() => {
+  setAccessTokenGetter(undefined);
+  vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -114,7 +117,7 @@ describe("integrations-page ingest response normalization", () => {
     ).resolves.toEqual(conflictPayload);
   });
 
-  it("sends credentials: same-origin in submitForm and runPipeline and normalizes 401 errors", async () => {
+  it("sends credentials in submitForm and runPipeline and normalizes 401 errors", async () => {
     const fetchMock = vi.fn().mockImplementation(
       async () =>
         new Response(JSON.stringify({ error: "operator session required" }), {
@@ -133,7 +136,7 @@ describe("integrations-page ingest response normalization", () => {
     expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/ingest/listings", {
       method: "POST",
       body: formData,
-      credentials: "same-origin",
+      credentials: "include",
     });
     expect(uploadResult.errors).toEqual([{ code: "HTTP_401", message: "operator session required" }]);
     expect(uploadResult.dryRun).toBe(true);
@@ -141,12 +144,28 @@ describe("integrations-page ingest response normalization", () => {
     const pipelineResult = await runPipeline({ mode: "built-in", targetKind: "listings", dryRun: false });
     expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/ingest/pipeline/run", {
       method: "POST",
-      credentials: "same-origin",
+      credentials: "include",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ mode: "built-in", targetKind: "listings", dryRun: false }),
     });
     expect(pipelineResult.errors).toEqual([{ code: "HTTP_401", message: "operator session required" }]);
     expect(pipelineResult.dryRun).toBe(false);
+  });
+
+  it("sends both ingestion requests to the configured API origin with the session token", async () => {
+    vi.stubEnv("VITE_TRACK_B_API_URL", "https://api.example.test");
+    setAccessTokenGetter(async () => "session-token");
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: "denied" }), { status: 401 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await submitForm("/api/ingest/listings", new FormData());
+    await runPipeline({ dryRun: true });
+    for (const [index, path] of ["/api/ingest/listings", "/api/ingest/pipeline/run"].entries()) {
+      const [url, options] = fetchMock.mock.calls[index] as [string, RequestInit];
+      expect(url).toBe(`https://api.example.test${path}`);
+      expect(new Headers(options.headers).get("Authorization")).toBe("Bearer session-token");
+      expect(options.credentials).toBe("include");
+    }
   });
 
   it("renders normalized error rows and guards against missing errors arrays in SummaryPanel", () => {

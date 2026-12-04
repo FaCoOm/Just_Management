@@ -107,9 +107,35 @@ export async function proposeBrowserTitle(input: { sourceAccount: string; listin
 
 // Use the global fetch API (Node 18+ or browser).
 // In Vite dev, calls are proxied; in production, point at the deployed API.
-const apiFetch: FetchFn = (...args) => fetch(...args);
+let getAccessToken: (() => Promise<string | null>) | undefined;
 
-function apiUrl(path: string): string {
+export function setAccessTokenGetter(getter: (() => Promise<string | null>) | undefined) {
+  getAccessToken = getter;
+}
+
+export const apiFetch: FetchFn = async (input, init) => {
+  const token = await getAccessToken?.();
+  if (!token) return init === undefined ? fetch(input) : fetch(input, init);
+  const target = new URL(input instanceof Request ? input.url : input.toString(), window.location.href);
+  const apiOrigin = new URL(import.meta.env.VITE_TRACK_B_API_URL || window.location.origin, window.location.href).origin;
+  if (target.origin !== apiOrigin) throw new Error("Refusing to send credentials to an unconfigured API origin");
+  const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+  headers.set("Authorization", `Bearer ${token}`);
+  return fetch(input, { ...init, headers, credentials: init?.credentials ?? "include" });
+};
+
+export async function downloadTaxExport(url: string): Promise<void> {
+  const response = await apiFetch(url);
+  if (!response.ok) throw new Error(`Download failed (${response.status})`);
+  const objectUrl = URL.createObjectURL(await response.blob());
+  const link = document.createElement("a");
+  link.href = objectUrl;
+  link.download = "tax-export.xlsx";
+  link.click();
+  URL.revokeObjectURL(objectUrl);
+}
+
+export function apiUrl(path: string): string {
   const base = import.meta.env.VITE_TRACK_B_API_URL ?? "";
   return `${base}${path}`;
 }

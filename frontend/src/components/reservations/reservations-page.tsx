@@ -46,6 +46,7 @@ import {
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { useReservationsPageData } from "@/hooks/use-page-data";
 import { createRestRepositories } from "@/lib/repositories";
+import { downloadTaxExport } from "@/lib/repositories/rest-repositories";
 import { dashboardKeys } from "@/lib/query-keys";
 import { formatVietnamDate } from "@/lib/vietnam-time";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -291,7 +292,7 @@ export function ReservationsPage() {
     try {
       const data = await repos.taxExport.run({ reservation_id: reservationId, date });
       if (data.jobId) {
-        window.open(repos.taxExport.getDownloadUrl({ jobId: data.jobId }), "_blank");
+        await downloadTaxExport(repos.taxExport.getDownloadUrl({ jobId: data.jobId }));
       }
     } catch (e) {
       console.error("Tax export failed:", e);

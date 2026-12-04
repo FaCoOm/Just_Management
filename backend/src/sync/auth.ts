@@ -1,27 +1,16 @@
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import express, { type RequestHandler } from "express";
+import { hasLegacyOperatorSession } from "../operator-auth";
 
 export const SYNC_SCOPES = ["ingest:listings", "ingest:reservations", "ingest:listing-profiles", "profiles:sensitive", "operations:read", "rooms:sensitive", "guest-requests:write", "browser-approvals:read", "browser-approvals:write"] as const;
 export type SyncScope = typeof SYNC_SCOPES[number];
 export type SyncCredential = { key: string; scopes: SyncScope[]; sourceAccounts: string[] };
 export type SyncConfig = { origin: string; credentials: SyncCredential[] };
 
-// The legacy ingest UI uses the same signed operator cookie as the One routes.
-// Keep verification identical to routes/one.ts until that module exposes its middleware.
 export const requireIngestOperatorSession: RequestHandler = (req, res, next) => {
-  const secret = process.env.ONE_SESSION_SECRET;
-  const cookie = req.header("cookie")?.split(";").map(part => part.trim())
-    .find(part => part.startsWith("one_operator_session="))?.slice("one_operator_session=".length);
-  const separator = cookie?.indexOf(".") ?? -1;
-  const expiresAt = Number(cookie?.slice(0, separator));
-  if (secret && cookie && separator > 0 && Number.isSafeInteger(expiresAt) && expiresAt > Date.now()) {
-    const payload = String(expiresAt);
-    const expected = Buffer.from(`${payload}.${createHmac("sha256", secret).update(payload).digest("base64url")}`);
-    const actual = Buffer.from(cookie);
-    if (actual.length === expected.length && timingSafeEqual(actual, expected)) {
-      next();
-      return;
-    }
+  if (res.locals.clerkOperator === true || hasLegacyOperatorSession(req.header("cookie"))) {
+    next();
+    return;
   }
   res.status(401).json({ error: "operator session required" });
 };

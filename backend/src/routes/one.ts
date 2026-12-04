@@ -15,6 +15,7 @@ import type { PrismaClient } from "@prisma/client";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { issueAuthKitToken } from "../integrations/one/auth-token";
 import { applyWebhookEvent, verifyWebhook, WebhookSignatureError } from "../integrations/one/webhooks";
+import { hasLegacyOperatorSession } from "../operator-auth";
 
 const SUPPORTED_PLATFORMS = new Set([
   "google-sheets",
@@ -89,23 +90,11 @@ function signSession(expiresAt: number): string | undefined {
 }
 
 function hasOperatorSession(req: Request): boolean {
-  const cookie = req.header("cookie")
-    ?.split(";")
-    .map((part) => part.trim())
-    .find((part) => part.startsWith(`${SESSION_COOKIE}=`))
-    ?.slice(SESSION_COOKIE.length + 1);
-  if (!cookie) return false;
-  const separator = cookie.indexOf(".");
-  const expiresAt = Number(cookie.slice(0, separator));
-  const expected = signSession(expiresAt);
-  if (separator < 1 || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now() || !expected) return false;
-  const expectedBytes = Buffer.from(expected);
-  const cookieBytes = Buffer.from(cookie);
-  return expectedBytes.length === cookieBytes.length && timingSafeEqual(expectedBytes, cookieBytes);
+  return hasLegacyOperatorSession(req.header("cookie"));
 }
 
 function requireOperatorSession(req: Request, res: Response, next: NextFunction): void {
-  if (!hasOperatorSession(req)) {
+  if (res.locals.clerkOperator !== true && !hasOperatorSession(req)) {
     res.status(401).json({ error: "operator session required" });
     return;
   }
@@ -123,7 +112,7 @@ function getString(body: Record<string, unknown>, key: string): string | undefin
 
 export function registerOneRoutes(app: Express, prisma: PrismaClient): void {
   app.get("/api/one/operator-session", (req: Request, res: Response) => {
-    res.status(200).json({ authenticated: hasOperatorSession(req) });
+    res.status(200).json({ authenticated: res.locals.clerkOperator === true || hasOperatorSession(req) });
   });
 
   app.post("/api/one/operator-session", (req: Request, res: Response) => {

@@ -16,6 +16,7 @@ import {
   AlertCircle, CheckCircle2, Clock, Eye, History, RefreshCw,
 } from "lucide-react";
 import { createRestRepositories } from "@/lib/repositories";
+import { downloadTaxExport } from "@/lib/repositories/rest-repositories";
 
 const repos = createRestRepositories();
 
@@ -275,7 +276,7 @@ export function TaxExportPage() {
         setActiveTab("history");
         await loadJobs();
         // Auto-download
-        handleDownload(data.jobId);
+        await handleDownload(data.jobId);
       }
     } catch (e) {
       console.error("Export failed:", e);
@@ -284,9 +285,13 @@ export function TaxExportPage() {
     }
   }
 
-  function handleDownload(jobId?: string) {
+  async function handleDownload(jobId?: string) {
     const url = repos.taxExport.getDownloadUrl(jobId ? { jobId } : { date: selectedDate });
-    window.open(url, "_blank");
+    try {
+      await downloadTaxExport(url);
+    } catch (error) {
+      console.error("Tax export download failed:", error);
+    }
   }
 
   function handlePreviewDownload() {

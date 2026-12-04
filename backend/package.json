@@ -33,6 +33,7 @@
     "seed:reservations-sot": "tsx scripts/seed-reservations-sot.ts"
   },
   "dependencies": {
+    "@clerk/express": "^2.1.103",
     "@prisma/client": "^6.0.0",
     "chokidar": "^5.0.0",
     "compression": "^1.8.2",

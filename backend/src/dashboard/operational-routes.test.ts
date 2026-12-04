@@ -28,6 +28,7 @@ describe("operational room routes", () => {
   const handlers = new Map(["SIGTERM", "SIGINT"].map(signal => [signal, new Set(process.listeners(signal))]));
 
   beforeAll(async () => {
+    vi.stubEnv("CLERK_AUTH_ENABLED", "false");
     let ready!: (server: Server) => void;
     const listening = new Promise<Server>(resolve => { ready = resolve; });
     const listen = express.application.listen;
@@ -49,6 +50,7 @@ describe("operational room routes", () => {
     for (const [signal, previous] of handlers) {
       for (const listener of process.listeners(signal)) if (!previous.has(listener)) process.removeListener(signal, listener as NodeJS.SignalsListener);
     }
+    vi.unstubAllEnvs();
   });
 
   it("hides archived room details and keeps active room details accessible", async () => {

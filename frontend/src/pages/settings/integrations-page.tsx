@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { proposeBrowserTitle } from "@/lib/repositories/rest-repositories";
+import { apiFetch, apiUrl, proposeBrowserTitle } from "@/lib/repositories/rest-repositories";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -138,10 +138,10 @@ export async function parseIngestSummaryResponse(
 export async function submitForm(url: string, formData: FormData): Promise<IngestSummaryResponse> {
   const dryRun = formData.get("dryRun") === "true";
   try {
-    const response = await fetch(url, {
+    const response = await apiFetch(apiUrl(url), {
       method: "POST",
       body: formData,
-      credentials: "same-origin",
+      credentials: "include",
     });
     return parseIngestSummaryResponse(response, dryRun);
   } catch (error) {
@@ -153,9 +153,9 @@ export async function submitForm(url: string, formData: FormData): Promise<Inges
 export async function runPipeline(payload: Record<string, unknown>): Promise<IngestSummaryResponse> {
   const dryRun = payload.dryRun === true || payload.dryRun === "true";
   try {
-    const response = await fetch("/api/ingest/pipeline/run", {
+    const response = await apiFetch(apiUrl("/api/ingest/pipeline/run"), {
       method: "POST",
-      credentials: "same-origin",
+      credentials: "include",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });

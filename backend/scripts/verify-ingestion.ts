@@ -123,6 +123,7 @@ async function runVerification(allowDbWrites: boolean) {
       HOME: process.env.HOME,
       DATABASE_URL: process.env.DATABASE_URL,
       PORT: "0",
+      CLERK_AUTH_ENABLED: "false",
       ONE_SESSION_SECRET: VERIFY_SESSION_SECRET,
       INGEST_SHEETS_PROVIDER: "withone",
       INGEST_PIPELINE_ENABLED: "false",
