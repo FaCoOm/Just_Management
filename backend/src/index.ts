@@ -148,6 +148,17 @@ app.use((req, res, next) => {
   express.json({ limit: "1mb" })(req, res, next);
 });
 app.use("/api", createPrivateApiBoundary());
+app.get("/api/auth/me", (_req, res) => {
+  if (res.locals.clerkOperator !== true) {
+    res.status(401).json({ error: "operator authentication required" });
+    return;
+  }
+  res.status(200).json({
+    authenticated: true,
+    userId: (res.locals.clerkUserId as string | undefined) ?? null,
+    authMode: process.env.CLERK_AUTH_ENABLED === "false" ? "disabled" : "clerk",
+  });
+});
 app.use("/api", createOtaOperatorRouter(prisma, isAllowedOrigin));
 app.use("/api", createOtaProfilesRouter(prisma, isAllowedOrigin));
 app.use("/api/inventory", createInventoryOperatorRouter(prisma, isAllowedOrigin));

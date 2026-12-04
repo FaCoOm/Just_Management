@@ -12,7 +12,7 @@ The three pages under **OTAs** (`/otas/mapping`, `/otas/profiles`, `/otas/sync-l
 | # | Likely HTTP Error | Root Cause in the Codebase |
 |---|---|---|
 | **1** | **`500 Internal Server Error`** | **6 unapplied Prisma migrations on Azure PostgreSQL.** The updated `main` branch introduces new tables (`browser_approvals`, `room_types`, `ota_listing_profiles`, `ota_listing_profile_revisions`, `ota_profile_credentials`) and new columns on `rooms`, `sync_runs`, and `sync_dead_letters`. Until `prisma migrate deploy` is applied to `webdbmujo.postgres.database.azure.com`, queries in `backend/src/routes/ota-operator.ts` and `backend/src/routes/ota-profiles.ts` throw Prisma `P2021`/`P2022` (table/column does not exist). |
-| **2** | **`401 Unauthorized`** (`operator session required`) | **Operator session not unlocked (or cookie/secret misconfigured).** Every `/api/otas/*`, `/api/channel-listings/*`, `/api/inventory/*`, and `/api/operator/browser-approvals/*` route requires a valid signed `one_operator_session` HttpOnly cookie (`backend/src/sync/auth.ts`). Until unlocked in **Settings** (via `ONE_OPERATOR_PASSWORD`), the OTAs pages render a destructive error alert. If `ONE_SESSION_SECRET` is unset or mismatched, every request returns `401`. |
+| **2** | **`401 Unauthorized` / `503`** | **Clerk operator authentication unconfigured or unauthenticated.** All private `/api/*` routes (including `/api/otas/*`, `/api/channel-listings/*`, `/api/inventory/*`, and `/api/operator/browser-approvals/*`) are guarded by Clerk JWT verification (`backend/src/operator-auth.ts`). If `CLERK_AUTH_ENABLED`, `CLERK_PUBLISHABLE_KEY`, `CLERK_SECRET_KEY`, or `CLERK_OPERATOR_USER_ID` / `CLERK_OPERATOR_USER_IDS` are missing on the backend, `/api/*` fails closed with `503`. |
 | **3** | **`404 Not Found`** | **Backend/Frontend build mismatch on Hostinger.** If Hostinger deployed the updated frontend without rebuilding the backend (`prisma generate && tsc`) and restarting `backend/dist/index.js`, the new `/api/otas/*` and `/api/sync/v1/*` routes do not exist on the running server. |
 | **4** | **`503 SYNC_NOT_CONFIGURED`** | **Missing extension sync & encryption env vars.** `/api/sync/v1/*` fails closed with `503` unless `SYNC_EXTENSION_ORIGIN` and `SYNC_API_KEYS` are configured in `backend/.env` (`backend/src/sync/auth.ts`). Sensitive profile credentials (`wifiSsid`, `wifiPass`, `keyDetails`) also require `PROFILE_CREDENTIALS_ENCRYPTION_KEY` (`backend/src/sync/listing-profiles.ts`). |
 
@@ -48,7 +48,7 @@ Two of the 6 pending migrations will **abort loudly** if your live Azure Postgre
 - If you load unpacked `official/dist/` on a **different** machine/profile without a pinned `"key"` in `manifest.json`, Chrome generates a different ID and `/api/sync/v1/*` will return `403 SYNC_ORIGIN_DENIED`.
 
 ### D. Security & Secret Hygiene
-- Per `docs/config.md`, ensure any previously exposed credentials (`ONE_SECRET_KEY`, `ONE_OPERATOR_PASSWORD`, `ONE_SESSION_SECRET`, `DATABASE_URL` password) are rotated.
+- Per `docs/config.md`, ensure any previously exposed credentials (`ONE_SECRET_KEY`, `ONE_SESSION_SECRET`, `CLERK_SECRET_KEY`, `DATABASE_URL` password) are rotated.
 - Keep `INGEST_PIPELINE_ENABLED=false` and `M_MANAGEMENT_LISTINGS_CREATE_INVENTORY=false` on the production server so the disk folder watcher never runs unexpectedly.
 - Never set `ALLOW_DEV_TUNNELS=true` in production.
 
@@ -111,10 +111,17 @@ DATABASE_URL="postgresql://<user>:<password>@webdbmujo.postgres.database.azure.c
 ALLOWED_ORIGINS=https://manage.mujosaigon.com,https://auth.withone.ai,https://app.withone.ai,https://api.withone.ai
 SLOW_REQUEST_THRESHOLD_MS=500
 
-# Operator Session & WithOne (required for /otas/* and /api/inventory/*)
+# Clerk Operator Authentication (from production Clerk instance)
+CLERK_AUTH_ENABLED=true
+CLERK_PUBLISHABLE_KEY=pk_live_<prod-publishable-key>
+CLERK_SECRET_KEY=sk_live_<prod-secret-key>
+CLERK_OPERATOR_USER_ID=user_<prod-operator-user-id>
+# Optional comma-separated allowlist for multiple operators:
+# CLERK_OPERATOR_USER_IDS=user_1,user_2
+
+# WithOne (uses Clerk operator auth + signed x-one-grant HMAC via ONE_SESSION_SECRET)
 ONE_SECRET_KEY=<live-withone-secret-key>
 ONE_API_BASE=https://api.withone.ai/v1
-ONE_OPERATOR_PASSWORD=<strong-password-min-16-chars>
 ONE_SESSION_SECRET=<random-secret-min-32-chars>
 ONE_OPERATOR_IDENTITY=operator
 ONE_AUTHKIT_DEFAULT_IDENTITY_TYPE=user
@@ -146,6 +153,8 @@ PROFILE_CREDENTIALS_ENCRYPTION_KEY=<generated-64-hex-char-key>
 # Empty string or https://manage.mujosaigon.com for same-origin Express serving
 VITE_TRACK_B_API_URL=
 VITE_ONE_AUTH_TOKEN_URL=/api/one/auth-token
+VITE_CLERK_AUTH_ENABLED=true
+VITE_CLERK_PUBLISHABLE_KEY=pk_live_<prod-publishable-key>
 ```
 
 ---
@@ -210,8 +219,8 @@ npm run start   # executes: node backend/dist/index.js
 
 Run through these checks in order on `https://manage.mujosaigon.com`:
 
-1. **API Health:** `GET https://manage.mujosaigon.com/api/health` -> `200 OK`.
-2. **Unlock Operator Session:** Navigate to **Settings** -> enter `ONE_OPERATOR_PASSWORD` -> confirm session unlocked (`one_operator_session` cookie set).
+1. **API Health:** `GET https://manage.mujosaigon.com/health` -> `200 OK` (note `/api/health` is not mounted and returns `404`).
+2. **Clerk Operator Sign-In:** Sign in at `https://manage.mujosaigon.com`, verify `GET /api/auth/me` returns `200 OK`, and open **Administration -> Integrations** (`/settings/integrations`) to confirm WithOne connections and Airbnb proposal controls are unlocked with no secondary password prompt.
 3. **OTAs — Mapping (`/otas/mapping`):** Loads with `200 OK` (no `401` or `500`), shows synced listings and mapping coverage bar.
 4. **OTAs — Profiles & Content (`/otas/profiles`):** Loads with `200 OK`, shows listing profiles, revision history, and **Propose...** buttons (including Directions / House manual / Checkout time).
 5. **OTAs — Sync Logs (`/otas/sync-logs`):** Loads with `200 OK`, shows sync runs and dead-letter queue.

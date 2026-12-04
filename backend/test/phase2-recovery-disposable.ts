@@ -1,24 +1,31 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { PrismaClient } from "@prisma/client";
 import express from "express";
 import { runDisposableVerification } from "../scripts/verify-ingestion-disposable";
+import { createClerkTestFixture } from "./helpers/clerk-test-auth";
 
 async function main() {
 await runDisposableVerification(async () => {
+  const { createPrivateApiBoundary } = await import("../src/operator-auth");
   const { createOtaOperatorRouter } = await import("../src/routes/ota-operator");
   const { processListingSync } = await import("../src/ingest/services/listings");
   const { processReservationSync } = await import("../src/ingest/services/reservations");
   const { createInventoryService } = await import("../src/routes/inventory-service");
   const { prisma: singleton } = await import("../src/lib/prisma");
   const db = new PrismaClient();
-  const secret = "disposable-only-operator-secret";
-  process.env.ONE_SESSION_SECRET = secret;
-  const expiry = String(Date.now() + 600_000);
-  const cookie = `one_operator_session=${expiry}.${createHmac("sha256", secret).update(expiry).digest("base64url")}`;
-  const app = express(); app.use(express.json()); app.use("/api", createOtaOperatorRouter(db, () => false));
+  const fixture = createClerkTestFixture("user_disposable_operator");
+  process.env.CLERK_AUTH_ENABLED = "true";
+  process.env.CLERK_OPERATOR_USER_ID = fixture.operatorUserId;
+  process.env.CLERK_PUBLISHABLE_KEY = fixture.publishableKey;
+  process.env.CLERK_SECRET_KEY = fixture.secretKey;
+  process.env.CLERK_JWT_KEY = fixture.jwtKey;
+  const authHeader = `Bearer ${fixture.signToken()}`;
+  const app = express();
+  app.use(express.json());
+  app.use("/api", createPrivateApiBoundary());
+  app.use("/api", createOtaOperatorRouter(db, () => false));
   app.use((error: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => { console.error(error); res.status(500).json({ error: "INTERNAL" }); });
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -26,7 +33,7 @@ await runDisposableVerification(async () => {
   const account = "phase2-recovery";
   const payload = { id: 12345, name: "Fixture listing", internalName: "MH - 05", extractedAt: "2026-01-02T00:00:00Z" };
   const post = async (id: string, action = "prepare", body: object = {}) => {
-    const response = await fetch(`${base}/api/sync-dead-letters/${id}/${action}`, { method: "POST", headers: { cookie, origin: base, "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(70_000) });
+    const response = await fetch(`${base}/api/sync-dead-letters/${id}/${action}`, { method: "POST", headers: { Authorization: authHeader, origin: base, "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(70_000) });
     return { status: response.status, body: await response.json() as Record<string, unknown> };
   };
   try {
@@ -93,7 +100,11 @@ await runDisposableVerification(async () => {
   } finally {
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
     await Promise.all([db.$disconnect(), singleton.$disconnect()]);
-    delete process.env.ONE_SESSION_SECRET;
+    delete process.env.CLERK_AUTH_ENABLED;
+    delete process.env.CLERK_OPERATOR_USER_ID;
+    delete process.env.CLERK_PUBLISHABLE_KEY;
+    delete process.env.CLERK_SECRET_KEY;
+    delete process.env.CLERK_JWT_KEY;
   }
 });
 }

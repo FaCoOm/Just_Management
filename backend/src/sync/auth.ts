@@ -1,14 +1,13 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import express, { type RequestHandler } from "express";
-import { hasLegacyOperatorSession } from "../operator-auth";
 
 export const SYNC_SCOPES = ["ingest:listings", "ingest:reservations", "ingest:listing-profiles", "profiles:sensitive", "operations:read", "rooms:sensitive", "guest-requests:write", "browser-approvals:read", "browser-approvals:write"] as const;
 export type SyncScope = typeof SYNC_SCOPES[number];
 export type SyncCredential = { key: string; scopes: SyncScope[]; sourceAccounts: string[] };
 export type SyncConfig = { origin: string; credentials: SyncCredential[] };
 
-export const requireIngestOperatorSession: RequestHandler = (req, res, next) => {
-  if (res.locals.clerkOperator === true || hasLegacyOperatorSession(req.header("cookie"))) {
+export const requireIngestOperatorSession: RequestHandler = (_req, res, next) => {
+  if (res.locals.clerkOperator === true) {
     next();
     return;
   }

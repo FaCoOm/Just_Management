@@ -24,6 +24,7 @@ it("fails closed at the actual production app boundary when activation is absent
       INGEST_VERIFICATION_ISOLATED: "true",
       DATABASE_URL: "postgresql://mock:mock@127.0.0.1:1/mock?connect_timeout=1",
       PORT: "0",
+      CLERK_AUTH_ENABLED: "",
       CLERK_SECRET_KEY: "sk_test_example",
       CLERK_PUBLISHABLE_KEY: "pk_test_example",
       CLERK_OPERATOR_USER_ID: "user_operator",

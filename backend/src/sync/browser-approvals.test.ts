@@ -1,10 +1,10 @@
 import express from "express";
-import { createHmac } from "node:crypto";
 import { type AddressInfo } from "node:net";
 import { type PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { registerSyncRoutes } from "./routes";
 import { createOperatorBrowserApprovalRouter } from "./browser-approvals";
+import { createTestClerkOperatorMiddleware } from "../../test/helpers/clerk-test-auth";
 
 const key = "a".repeat(32);
 const listing = { id: "listing", source_metadata: { latest_observation: { title: "Observed" } } as Record<string, unknown> };
@@ -27,6 +27,7 @@ const db = {
 };
 const app = express();
 app.use(express.json());
+app.use(createTestClerkOperatorMiddleware());
 app.use('/api/operator', createOperatorBrowserApprovalRouter(db as unknown as PrismaClient));
 app.use("/api/sync/v1", registerSyncRoutes(db as unknown as PrismaClient, () => {}, {
   origin: `chrome-extension://${"a".repeat(32)}`,
@@ -69,41 +70,26 @@ it("rejects unsupported or invalid changes, wrong accounts, and missing scopes",
   expect((await fetch(`${base}?sourceAccount=account`)).status).toBe(401);
 });
 
-it('requires a signed operator session and same origin for Management UI proposals', async () => {
+it('requires an operator session and same origin for Management UI proposals', async () => {
   const endpoint = base.replace('/api/sync/v1', '/api/operator');
-  const original = process.env.ONE_SESSION_SECRET;
-  process.env.ONE_SESSION_SECRET = 'approval-test-secret';
-  try {
-    const expires = String(Date.now() + 60000);
-    const signature = createHmac('sha256', process.env.ONE_SESSION_SECRET).update(expires).digest('base64url');
-    const cookie = `one_operator_session=${expires}.${signature}`;
-    const send = (extra: Record<string, string>) => fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json', ...extra }, body: JSON.stringify(proposal) });
-    expect((await send({})).status).toBe(401);
-    expect((await send({ Cookie: cookie, Origin: 'https://evil.example' })).status).toBe(403);
-    expect((await send({ Cookie: cookie })).status).toBe(403);
-    const result = await send({ Cookie: cookie, Origin: new URL(base).origin });
-    expect(result.status).toBe(201);
-    expect((await result.json()).request.sourceAccount).toBe('account');
-  } finally {
-    if (original === undefined) delete process.env.ONE_SESSION_SECRET; else process.env.ONE_SESSION_SECRET = original;
-  }
+  const send = (extra: Record<string, string>) => fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json', ...extra }, body: JSON.stringify(proposal) });
+  expect((await send({})).status).toBe(401);
+  expect((await send({ 'x-test-clerk-operator': 'true', Origin: 'https://evil.example' })).status).toBe(403);
+  expect((await send({ 'x-test-clerk-operator': 'true' })).status).toBe(403);
+  const result = await send({ 'x-test-clerk-operator': 'true', Origin: new URL(base).origin });
+  expect(result.status).toBe(201);
+  expect((await result.json()).request.sourceAccount).toBe('account');
 });
 
 it('requires an operator session to inspect approval status and excludes claim tokens', async () => {
   const endpoint = base.replace('/api/sync/v1', '/api/operator');
-  const original = process.env.ONE_SESSION_SECRET;
-  process.env.ONE_SESSION_SECRET = 'approval-test-secret';
-  try {
-    expect((await fetch(endpoint)).status).toBe(401);
-    const expires = String(Date.now() + 60000);
-    const signature = createHmac('sha256', process.env.ONE_SESSION_SECRET).update(expires).digest('base64url');
-    const response = await fetch(endpoint, { headers: { Cookie: `one_operator_session=${expires}.${signature}` } });
-    expect(response.status).toBe(200);
-    expect(response.headers.get('cache-control')).toBe('no-store');
-    const result = await response.text();
-    expect(result).not.toContain('claim_hash');
-    expect(JSON.parse(result).approvals).toEqual(expect.arrayContaining([expect.objectContaining({ status: 'pending' })]));
-  } finally { if (original === undefined) delete process.env.ONE_SESSION_SECRET; else process.env.ONE_SESSION_SECRET = original; }
+  expect((await fetch(endpoint)).status).toBe(401);
+  const response = await fetch(endpoint, { headers: { 'x-test-clerk-operator': 'true' } });
+  expect(response.status).toBe(200);
+  expect(response.headers.get('cache-control')).toBe('no-store');
+  const result = await response.text();
+  expect(result).not.toContain('claim_hash');
+  expect(JSON.parse(result).approvals).toEqual(expect.arrayContaining([expect.objectContaining({ status: 'pending' })]));
 });
 
 it('bounds request bytes and stored request count without dropping existing metadata', async () => {

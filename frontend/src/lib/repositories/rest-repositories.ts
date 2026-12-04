@@ -119,9 +119,19 @@ export const apiFetch: FetchFn = async (input, init) => {
   const target = new URL(input instanceof Request ? input.url : input.toString(), window.location.href);
   const apiOrigin = new URL(import.meta.env.VITE_TRACK_B_API_URL || window.location.origin, window.location.href).origin;
   if (target.origin !== apiOrigin) throw new Error("Refusing to send credentials to an unconfigured API origin");
-  const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-  headers.set("Authorization", `Bearer ${token}`);
-  return fetch(input, { ...init, headers, credentials: init?.credentials ?? "include" });
+  const buildInit = (bearer: string): RequestInit => {
+    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+    headers.set("Authorization", `Bearer ${bearer}`);
+    return { ...init, headers, credentials: init?.credentials ?? "include" };
+  };
+  const response = await fetch(input, buildInit(token));
+  if (response.status === 401 && !(input instanceof Request)) {
+    const refreshedToken = await getAccessToken?.();
+    if (refreshedToken && refreshedToken !== token) {
+      return fetch(input, buildInit(refreshedToken));
+    }
+  }
+  return response;
 };
 
 export async function downloadTaxExport(url: string): Promise<void> {
@@ -559,29 +569,6 @@ const taxExportRepo: TaxExportRepository = {
 const integrationRepo: IntegrationRepository = {
   async getStatus() {
     return getJson("/api/integrations/status");
-  },
-  async getOperatorSession() {
-    return getJson("/api/one/operator-session");
-  },
-  async loginOperator(password) {
-    const res = await apiFetch(apiUrl("/api/one/operator-session"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password }),
-    });
-    if (!res.ok) {
-      if (res.status === 401) {
-        throw new Error("Invalid operator password.");
-      }
-      if (res.status === 500) {
-        throw new Error("Server error or CORS rejection. Please check backend configuration.");
-      }
-      throw new Error(`Authentication failed (${res.status}).`);
-    }
-  },
-  async logoutOperator() {
-    const res = await apiFetch(apiUrl("/api/one/operator-session"), { method: "DELETE" });
-    if (!res.ok) throw new Error(`Logout failed: ${res.status}`);
   },
   async mintAuthGrant() {
     const res = await apiFetch(apiUrl("/api/one/auth-grant"), {

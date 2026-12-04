@@ -1,14 +1,15 @@
 import React from "react"
-import { StrictMode, useEffect, useState } from "react"
+import { StrictMode, useEffect, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { QueryClientProvider } from "@tanstack/react-query"
 import { ReactQueryDevtools } from "@tanstack/react-query-devtools"
 import { RouterProvider } from "@tanstack/react-router"
-import { ClerkProvider, SignIn, UserButton, useAuth } from "@clerk/react"
+import { ClerkProvider, SignIn, UserButton, useAuth, useClerk } from "@clerk/react"
 import { shadcn } from "@clerk/ui/themes"
 
 import "./index.css"
 import { ThemeProvider } from "@/components/theme-provider.tsx"
+import { Button } from "@/components/ui/button"
 import { Toaster } from "@/components/ui/sonner"
 import { createAppQueryClient } from "@/lib/query-client"
 import { router } from "./router"
@@ -18,7 +19,12 @@ const queryClient = createAppQueryClient()
 
 function ClerkGate() {
   const { isLoaded, isSignedIn, getToken, userId } = useAuth()
+  const { signOut } = useClerk()
+  const getTokenRef = useRef(getToken)
+  getTokenRef.current = getToken
   const [access, setAccess] = useState<"loading" | "allowed" | "denied" | "error">("loading")
+  const [retryKey, setRetryKey] = useState(0)
+
   useEffect(() => {
     let active = true
     setAccess("loading")
@@ -27,19 +33,42 @@ function ClerkGate() {
       setAccessTokenGetter(undefined)
       return () => { active = false }
     }
-    setAccessTokenGetter(() => getToken())
-    apiFetch(`${import.meta.env.VITE_TRACK_B_API_URL ?? ""}/api/one/operator-session`)
+    setAccessTokenGetter(() => getTokenRef.current())
+    apiFetch(`${import.meta.env.VITE_TRACK_B_API_URL ?? ""}/api/auth/me`)
       .then(async response => {
+        if (response.status === 403) return { authenticated: false }
         if (!response.ok) throw new Error(`Authentication check failed (${response.status})`)
         return response.json() as Promise<{ authenticated: boolean }>
       })
       .then(result => { if (active) setAccess(result.authenticated ? "allowed" : "denied") })
       .catch(() => { if (active) setAccess("error") })
     return () => { active = false; setAccessTokenGetter(undefined); queryClient.clear() }
-  }, [isLoaded, isSignedIn, getToken, userId])
+  }, [isLoaded, isSignedIn, userId, retryKey])
+
   if (!isLoaded || (isSignedIn && access === "loading")) return <main className="p-8">Loading authentication...</main>
   if (!isSignedIn) return <main className="flex min-h-svh items-center justify-center"><SignIn routing="hash" /></main>
-  if (access !== "allowed") return <main className="flex min-h-svh flex-col items-center justify-center gap-4"><p>{access === "denied" ? "This account is not authorized." : "Unable to verify operator access."}</p><UserButton /></main>
+  if (access === "denied") {
+    return (
+      <main className="flex min-h-svh flex-col items-center justify-center gap-4 p-6 text-center">
+        <p>This account is not authorized.</p>
+        <div className="flex items-center gap-3">
+          <UserButton />
+          <Button variant="outline" onClick={() => void signOut()}>Sign out</Button>
+        </div>
+      </main>
+    )
+  }
+  if (access === "error") {
+    return (
+      <main className="flex min-h-svh flex-col items-center justify-center gap-4 p-6 text-center">
+        <p>Unable to verify operator access.</p>
+        <div className="flex items-center gap-3">
+          <Button onClick={() => setRetryKey(k => k + 1)}>Retry</Button>
+          <Button variant="outline" onClick={() => void signOut()}>Sign out</Button>
+        </div>
+      </main>
+    )
+  }
   return <RouterProvider router={router} />
 }
 
