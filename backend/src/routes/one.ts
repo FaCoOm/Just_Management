@@ -24,9 +24,6 @@ const SUPPORTED_PLATFORMS = new Set([
   "notion",
 ]);
 
-const SESSION_COOKIE = "one_operator_session";
-const SESSION_DURATION_MS = 12 * 60 * 60 * 1000;
-
 const GRANT_HEADER = "x-one-grant";
 const GRANT_TTL_MS = 5 * 60 * 1000;
 
@@ -80,32 +77,8 @@ function verifyGrant(grant: string | undefined): AuthGrantPayload | null {
   }
 }
 
-function signSession(expiresAt: number): string | undefined {
-  const secret = process.env.ONE_SESSION_SECRET;
-  if (!secret) return undefined;
-  const payload = String(expiresAt);
-  const signature = createHmac("sha256", secret).update(payload).digest("base64url");
-  return `${payload}.${signature}`;
-}
-
-function hasOperatorSession(req: Request): boolean {
-  const cookie = req.header("cookie")
-    ?.split(";")
-    .map((part) => part.trim())
-    .find((part) => part.startsWith(`${SESSION_COOKIE}=`))
-    ?.slice(SESSION_COOKIE.length + 1);
-  if (!cookie) return false;
-  const separator = cookie.indexOf(".");
-  const expiresAt = Number(cookie.slice(0, separator));
-  const expected = signSession(expiresAt);
-  if (separator < 1 || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now() || !expected) return false;
-  const expectedBytes = Buffer.from(expected);
-  const cookieBytes = Buffer.from(cookie);
-  return expectedBytes.length === cookieBytes.length && timingSafeEqual(expectedBytes, cookieBytes);
-}
-
-function requireOperatorSession(req: Request, res: Response, next: NextFunction): void {
-  if (!hasOperatorSession(req)) {
+function requireOperatorSession(_req: Request, res: Response, next: NextFunction): void {
+  if (res.locals.clerkOperator !== true) {
     res.status(401).json({ error: "operator session required" });
     return;
   }
@@ -122,50 +95,15 @@ function getString(body: Record<string, unknown>, key: string): string | undefin
 }
 
 export function registerOneRoutes(app: Express, prisma: PrismaClient): void {
-  app.get("/api/one/operator-session", (req: Request, res: Response) => {
-    res.status(200).json({ authenticated: hasOperatorSession(req) });
-  });
-
-  app.post("/api/one/operator-session", (req: Request, res: Response) => {
-    const body = isObject(req.body) ? req.body : {};
-    const password = getString(body, "password")?.trim();
-    const expected = process.env.ONE_OPERATOR_PASSWORD?.trim();
-    const sessionSecret = process.env.ONE_SESSION_SECRET?.trim();
-    if (!expected || !sessionSecret || !password) {
-      res.status(401).json({ error: "invalid operator credentials" });
+  app.get("/api/one/operator-session", (_req: Request, res: Response) => {
+    if (res.locals.clerkOperator !== true) {
+      res.status(401).json({ error: "operator session required" });
       return;
     }
-    const expectedBytes = createHmac("sha256", sessionSecret).update(expected).digest();
-    const passwordBytes = createHmac("sha256", sessionSecret).update(password).digest();
-    if (!timingSafeEqual(expectedBytes, passwordBytes)) {
-      res.status(401).json({ error: "invalid operator credentials" });
-      return;
-    }
-    const value = signSession(Date.now() + SESSION_DURATION_MS);
-    if (!value) {
-      res.status(500).json({ error: "operator session unavailable" });
-      return;
-    }
-    const isHttps = req.secure || req.header("x-forwarded-proto") === "https" || process.env.NODE_ENV === "production";
-    res.cookie(SESSION_COOKIE, value, {
-      httpOnly: true,
-      secure: isHttps,
-      sameSite: "lax",
-      maxAge: SESSION_DURATION_MS,
-      path: "/",
+    res.status(200).json({
+      authenticated: true,
+      userId: (res.locals.clerkUserId as string | undefined) ?? null,
     });
-    res.sendStatus(204);
-  });
-
-  app.delete("/api/one/operator-session", (req: Request, res: Response) => {
-    const isHttps = req.secure || req.header("x-forwarded-proto") === "https" || process.env.NODE_ENV === "production";
-    res.clearCookie(SESSION_COOKIE, {
-      httpOnly: true,
-      secure: isHttps,
-      sameSite: "lax",
-      path: "/",
-    });
-    res.sendStatus(204);
   });
 
   app.post("/api/one/auth-grant", requireOperatorSession, (_req: Request, res: Response) => {

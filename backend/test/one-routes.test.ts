@@ -4,15 +4,19 @@ import { createServer, type Server } from "node:http";
 import { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import { registerOneRoutes } from "../src/routes/one.js";
+import { createTestClerkOperatorMiddleware } from "./helpers/clerk-test-auth.js";
 
 interface TestServer {
   baseUrl: string;
   close(): Promise<void>;
 }
 
+const operatorHeaders = { "x-test-clerk-operator": "true" };
+
 async function startTestServer(): Promise<TestServer> {
   const app: Express = express();
   app.use(express.json());
+  app.use(createTestClerkOperatorMiddleware());
   registerOneRoutes(app, { integration_connections: {} } as never);
 
   const server: Server = createServer(app);
@@ -33,7 +37,6 @@ describe("POST /api/one/auth-token", () => {
   let ts: TestServer | undefined;
 
   beforeEach(() => {
-    process.env.ONE_OPERATOR_PASSWORD = "correct horse battery staple";
     process.env.ONE_SESSION_SECRET = "test-session-secret-with-enough-entropy";
     process.env.ONE_SECRET_KEY = "test-secret";
     process.env.ONE_API_BASE = "https://one.example/v1";
@@ -42,13 +45,12 @@ describe("POST /api/one/auth-token", () => {
   afterEach(async () => {
     await ts?.close();
     ts = undefined;
-    delete process.env.ONE_OPERATOR_PASSWORD;
     delete process.env.ONE_SESSION_SECRET;
     delete process.env.ONE_SECRET_KEY;
     delete process.env.ONE_API_BASE;
   });
 
-  it("rejects token issuance without an operator session", async () => {
+  it("rejects token issuance without an operator session or grant", async () => {
     ts = await startTestServer();
 
     const res = await fetch(`${ts.baseUrl}/api/one/auth-token`, { method: "POST" });
@@ -56,7 +58,7 @@ describe("POST /api/one/auth-token", () => {
     assert.equal(res.status, 401);
   });
 
-  it("rejects a forged operator session", async () => {
+  it("rejects legacy operator session cookies", async () => {
     ts = await startTestServer();
 
     const res = await fetch(`${ts.baseUrl}/api/one/auth-token`, {
@@ -67,20 +69,24 @@ describe("POST /api/one/auth-token", () => {
     assert.equal(res.status, 401);
   });
 
-  it("rejects an incorrect operator password", async () => {
+  it("returns 404 for removed legacy POST/DELETE /api/one/operator-session routes", async () => {
     ts = await startTestServer();
 
-    const res = await fetch(`${ts.baseUrl}/api/one/operator-session`, {
+    const postRes = await fetch(`${ts.baseUrl}/api/one/operator-session`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password: "wrong" }),
+      headers: { ...operatorHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ password: "any" }),
+    });
+    const deleteRes = await fetch(`${ts.baseUrl}/api/one/operator-session`, {
+      method: "DELETE",
+      headers: operatorHeaders,
     });
 
-    assert.equal(res.status, 401);
-    assert.equal(res.headers.get("set-cookie"), null);
+    assert.equal(postRes.status, 404);
+    assert.equal(deleteRes.status, 404);
   });
 
-  it("forwards widget pagination to WithOne", async () => {
+  it("forwards widget pagination to WithOne using a Clerk-minted grant", async () => {
     const originalFetch = globalThis.fetch;
     try {
       let requestedUrl = "";
@@ -97,24 +103,16 @@ describe("POST /api/one/auth-token", () => {
       };
 
       ts = await startTestServer();
-      const login = await fetch(`${ts.baseUrl}/api/one/operator-session`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ password: "correct horse battery staple" }),
-      });
-      const cookie = login.headers.get("set-cookie");
-      assert.equal(login.status, 204);
-      assert.ok(cookie?.includes("HttpOnly"));
-
       const grantRes = await fetch(`${ts.baseUrl}/api/one/auth-grant`, {
         method: "POST",
-        headers: { Cookie: cookie ?? "" },
+        headers: operatorHeaders,
       });
+      assert.equal(grantRes.status, 200);
       const { grant } = (await grantRes.json()) as { grant: string };
 
       const res = await fetch(`${ts.baseUrl}/api/one/auth-token?page=3&limit=25`, {
         method: "POST",
-        headers: { Cookie: cookie ?? "", "Content-Type": "application/json", "x-one-grant": grant },
+        headers: { "Content-Type": "application/json", "x-one-grant": grant },
         body: "{}",
       });
 
@@ -124,31 +122,12 @@ describe("POST /api/one/auth-token", () => {
       globalThis.fetch = originalFetch;
     }
   });
-
-  it("revokes the operator session on logout", async () => {
-    ts = await startTestServer();
-    const login = await fetch(`${ts.baseUrl}/api/one/operator-session`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password: "correct horse battery staple" }),
-    });
-    const cookie = login.headers.get("set-cookie") ?? "";
-
-    const logout = await fetch(`${ts.baseUrl}/api/one/operator-session`, {
-      method: "DELETE",
-      headers: { Cookie: cookie },
-    });
-
-    assert.equal(logout.status, 204);
-    assert.match(logout.headers.get("set-cookie") ?? "", /Expires=Thu, 01 Jan 1970 00:00:00 GMT/);
-  });
 });
 
 describe("POST /api/one/auth-grant", () => {
   let ts: TestServer | undefined;
 
   beforeEach(() => {
-    process.env.ONE_OPERATOR_PASSWORD = "correct horse battery staple";
     process.env.ONE_SESSION_SECRET = "test-session-secret-with-enough-entropy";
     process.env.ONE_SECRET_KEY = "test-secret";
     process.env.ONE_API_BASE = "https://one.example/v1";
@@ -158,22 +137,11 @@ describe("POST /api/one/auth-grant", () => {
   afterEach(async () => {
     await ts?.close();
     ts = undefined;
-    delete process.env.ONE_OPERATOR_PASSWORD;
     delete process.env.ONE_SESSION_SECRET;
     delete process.env.ONE_SECRET_KEY;
     delete process.env.ONE_API_BASE;
     delete process.env.ONE_AUTHKIT_DEFAULT_IDENTITY_TYPE;
   });
-
-  async function loginForGrant(): Promise<string> {
-    ts = await startTestServer();
-    const login = await fetch(`${ts.baseUrl}/api/one/operator-session`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password: "correct horse battery staple" }),
-    });
-    return login.headers.get("set-cookie") ?? "";
-  }
 
   it("rejects unauthenticated grant requests", async () => {
     ts = await startTestServer();
@@ -193,10 +161,10 @@ describe("POST /api/one/auth-grant", () => {
   });
 
   it("mints a signed grant that decodes to operator + user identity", async () => {
-    const cookie = await loginForGrant();
-    const res = await fetch(`${ts!.baseUrl}/api/one/auth-grant`, {
+    ts = await startTestServer();
+    const res = await fetch(`${ts.baseUrl}/api/one/auth-grant`, {
       method: "POST",
-      headers: { Cookie: cookie },
+      headers: operatorHeaders,
     });
     assert.equal(res.status, 200);
     const body = (await res.json()) as { grant: string; expiresAt: number };
@@ -207,7 +175,7 @@ describe("POST /api/one/auth-grant", () => {
     assert.ok(decoded.exp > Date.now());
   });
 
-  it("round-trips grant + token so AuthKit iframe can authorize without the operator cookie", async () => {
+  it("round-trips grant + token so AuthKit iframe can authorize independently", async () => {
     const originalFetch = globalThis.fetch;
     try {
       let requestedBody = "";
@@ -221,14 +189,14 @@ describe("POST /api/one/auth-grant", () => {
         });
       };
 
-      const cookie = await loginForGrant();
-      const grantRes = await fetch(`${ts!.baseUrl}/api/one/auth-grant`, {
+      ts = await startTestServer();
+      const grantRes = await fetch(`${ts.baseUrl}/api/one/auth-grant`, {
         method: "POST",
-        headers: { Cookie: cookie },
+        headers: operatorHeaders,
       });
       const { grant } = (await grantRes.json()) as { grant: string };
 
-      const tokenRes = await fetch(`${ts!.baseUrl}/api/one/auth-token`, {
+      const tokenRes = await fetch(`${ts.baseUrl}/api/one/auth-token`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-one-grant": grant },
         body: JSON.stringify({ identity: "attacker", identityType: "team" }),
@@ -242,10 +210,10 @@ describe("POST /api/one/auth-grant", () => {
   });
 
   it("rejects token issuance without any grant header", async () => {
-    const cookie = await loginForGrant();
-    const res = await fetch(`${ts!.baseUrl}/api/one/auth-token`, {
+    ts = await startTestServer();
+    const res = await fetch(`${ts.baseUrl}/api/one/auth-token`, {
       method: "POST",
-      headers: { Cookie: cookie, "Content-Type": "application/json" },
+      headers: { ...operatorHeaders, "Content-Type": "application/json" },
       body: "{}",
     });
     assert.equal(res.status, 401);
@@ -254,18 +222,18 @@ describe("POST /api/one/auth-grant", () => {
   });
 
   it("rejects token issuance with a tampered grant", async () => {
-    const cookie = await loginForGrant();
-    const grantRes = await fetch(`${ts!.baseUrl}/api/one/auth-grant`, {
+    ts = await startTestServer();
+    const grantRes = await fetch(`${ts.baseUrl}/api/one/auth-grant`, {
       method: "POST",
-      headers: { Cookie: cookie },
+      headers: operatorHeaders,
     });
     const { grant } = (await grantRes.json()) as { grant: string };
     const [bodyPart, sigPart] = grant.split(".");
     const tampered = `${bodyPart}.${sigPart.slice(0, -2)}ff`;
 
-    const res = await fetch(`${ts!.baseUrl}/api/one/auth-token`, {
+    const res = await fetch(`${ts.baseUrl}/api/one/auth-token`, {
       method: "POST",
-      headers: { Cookie: cookie, "Content-Type": "application/json", "x-one-grant": tampered },
+      headers: { ...operatorHeaders, "Content-Type": "application/json", "x-one-grant": tampered },
       body: "{}",
     });
     assert.equal(res.status, 401);

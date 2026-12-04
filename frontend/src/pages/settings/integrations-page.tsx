@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { proposeBrowserTitle } from "@/lib/repositories/rest-repositories";
+import { apiFetch, apiUrl, proposeBrowserTitle } from "@/lib/repositories/rest-repositories";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -12,9 +12,6 @@ import { useIntegrationStatus } from "@/hooks/use-integration-status";
 import {
   useConnections,
   useDisconnect,
-  useOperatorLogin,
-  useOperatorLogout,
-  useOperatorSession,
 } from "@/hooks/use-one-connections";
 import { type IngestSummaryResponse, usePipelineStatus } from "@/hooks/use-pipeline-status";
 
@@ -138,10 +135,10 @@ export async function parseIngestSummaryResponse(
 export async function submitForm(url: string, formData: FormData): Promise<IngestSummaryResponse> {
   const dryRun = formData.get("dryRun") === "true";
   try {
-    const response = await fetch(url, {
+    const response = await apiFetch(apiUrl(url), {
       method: "POST",
       body: formData,
-      credentials: "same-origin",
+      credentials: "include",
     });
     return parseIngestSummaryResponse(response, dryRun);
   } catch (error) {
@@ -153,9 +150,9 @@ export async function submitForm(url: string, formData: FormData): Promise<Inges
 export async function runPipeline(payload: Record<string, unknown>): Promise<IngestSummaryResponse> {
   const dryRun = payload.dryRun === true || payload.dryRun === "true";
   try {
-    const response = await fetch("/api/ingest/pipeline/run", {
+    const response = await apiFetch(apiUrl("/api/ingest/pipeline/run"), {
       method: "POST",
-      credentials: "same-origin",
+      credentials: "include",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
@@ -176,7 +173,7 @@ const CONNECTORS: Array<{ key: ConnectorKey; label: string }> = [
   { key: "google-drive", label: "Google Drive" },
   { key: "gmail", label: "Gmail" },
 ];
-function ConnectorAvailabilityList({ authenticated, savedRows }: { authenticated: boolean; savedRows: Array<{ platform: string; connection_key: string; status: string }> }) {
+function ConnectorAvailabilityList({ savedRows }: { savedRows: Array<{ platform: string; connection_key: string; status: string }> }) {
   return (
     <div className="rounded-lg border p-3 text-sm">
       <div className="mb-2 text-xs uppercase tracking-wide text-muted-foreground">Available connectors</div>
@@ -190,27 +187,18 @@ function ConnectorAvailabilityList({ authenticated, savedRows }: { authenticated
                 <div className="font-medium">{label}</div>
                 <div className="text-xs text-muted-foreground">{matches.length === 0 ? "No saved connection" : `${matches.length} saved`}</div>
               </div>
-              {authenticated && validated ? <Badge>Validated</Badge> : <Badge variant="outline">{authenticated ? "Not validated" : "Locked"}</Badge>}
+              {validated ? <Badge>Validated</Badge> : <Badge variant="outline">Not validated</Badge>}
             </li>
           );
         })}
       </ul>
-      {!authenticated ? (
-        <p className="mt-2 text-xs text-muted-foreground">
-          Authenticate via the Operator Access card above to unlock connect actions for these providers.
-        </p>
-      ) : null}
     </div>
   );
 }
 export function IntegrationsPage() {
-  const operatorSession = useOperatorSession();
-  const operatorLogin = useOperatorLogin();
-  const operatorLogout = useOperatorLogout();
-  const authenticated = operatorSession.data?.authenticated === true;
   const integrationStatus = useIntegrationStatus();
   const status = usePipelineStatus();
-  const connections = useConnections(authenticated);
+  const connections = useConnections();
   const disconnect = useDisconnect();
   const [uploadSummary, setUploadSummary] = useState<IngestSummaryResponse | null>(null);
   const [runSummary, setRunSummary] = useState<IngestSummaryResponse | null>(null);
@@ -222,7 +210,6 @@ export function IntegrationsPage() {
   const [runSourceAccount, setRunSourceAccount] = useState("airbnb-main");
   const [runDryRun, setRunDryRun] = useState(true);
   const [connectionKey, setConnectionKey] = useState("");
-  const [operatorPassword, setOperatorPassword] = useState("");
   const [approvalAccount, setApprovalAccount] = useState("");
   const [approvalListing, setApprovalListing] = useState("");
   const [approvalTitle, setApprovalTitle] = useState("");
@@ -238,11 +225,6 @@ export function IntegrationsPage() {
       mountedRef.current = false;
     };
   }, []);
-
-  const onOperatorLogin = (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    operatorLogin.mutate(operatorPassword.trim(), { onSuccess: () => setOperatorPassword("") });
-  };
 
   const providerState = integrationStatus.isLoading
     ? "checking"
@@ -319,7 +301,7 @@ export function IntegrationsPage() {
           <CardContent>
             <form className="grid gap-3" onSubmit={async event => {
               event.preventDefault();
-              if (!authenticated || approvalBusy) return;
+              if (approvalBusy) return;
               setApprovalBusy(true);
               try {
                 const result = await proposeBrowserTitle({ sourceAccount: approvalAccount.trim(), listingId: approvalListing.trim(), title: approvalTitle.trim() });
@@ -327,69 +309,12 @@ export function IntegrationsPage() {
               } catch { setApprovalStatus("Could not create request. Check the operator session, account, listing ID, and public title."); }
               finally { setApprovalBusy(false); }
             }}>
-              <Label>Source account<Input required value={approvalAccount} onChange={event => setApprovalAccount(event.target.value)} disabled={!authenticated || approvalBusy} /></Label>
-              <Label>Airbnb listing ID<Input required pattern="[0-9]{5,}" value={approvalListing} onChange={event => setApprovalListing(event.target.value)} disabled={!authenticated || approvalBusy} /></Label>
-              <Label>Proposed public title<Input required maxLength={50} value={approvalTitle} onChange={event => setApprovalTitle(event.target.value)} disabled={!authenticated || approvalBusy} /></Label>
-              <Button type="submit" disabled={!authenticated || approvalBusy}>{approvalBusy ? "Creating request..." : "Create pending approval"}</Button>
-              <p role="status">{approvalStatus || (authenticated ? "No request created yet." : "Sign in with Operator Access to create proposals.")}</p>
+              <Label>Source account<Input required value={approvalAccount} onChange={event => setApprovalAccount(event.target.value)} disabled={approvalBusy} /></Label>
+              <Label>Airbnb listing ID<Input required pattern="[0-9]{5,}" value={approvalListing} onChange={event => setApprovalListing(event.target.value)} disabled={approvalBusy} /></Label>
+              <Label>Proposed public title<Input required maxLength={50} value={approvalTitle} onChange={event => setApprovalTitle(event.target.value)} disabled={approvalBusy} /></Label>
+              <Button type="submit" disabled={approvalBusy}>{approvalBusy ? "Creating request..." : "Create pending approval"}</Button>
+              <p role="status">{approvalStatus || "No request created yet."}</p>
             </form>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle>Operator Access</CardTitle>
-            <CardDescription>Authenticate before managing provider connections.</CardDescription>
-          </CardHeader>
-          <CardContent>
-            {operatorSession.isLoading ? (
-              <p className="text-sm text-muted-foreground">Checking operator session...</p>
-            ) : authenticated ? (
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <Badge>Authenticated</Badge>
-                  <p className="mt-2 text-sm text-muted-foreground">Connection controls are unlocked for this browser session.</p>
-                </div>
-                <Button variant="outline" disabled={operatorLogout.isPending} onClick={() => operatorLogout.mutate()}>
-                  {operatorLogout.isPending ? "Signing out..." : "Sign out"}
-                </Button>
-              </div>
-            ) : (
-              <form className="max-w-md space-y-3" onSubmit={onOperatorLogin}>
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-                  <Label className="flex-1">
-                    Operator password
-                    <Input
-                      type="password"
-                      autoComplete="current-password"
-                      value={operatorPassword}
-                      aria-invalid={operatorLogin.isError}
-                      aria-describedby={operatorLogin.isError ? "operator-login-error" : undefined}
-                      onChange={(event) => {
-                        if (operatorLogin.isError) {
-                          operatorLogin.reset();
-                        }
-                        setOperatorPassword(event.target.value);
-                      }}
-                      required
-                    />
-                  </Label>
-                  <Button type="submit" disabled={operatorLogin.isPending}>
-                    {operatorLogin.isPending ? "Signing in..." : "Sign in"}
-                  </Button>
-                </div>
-                {operatorLogin.isError ? (
-                  <p
-                    id="operator-login-error"
-                    role="alert"
-                    aria-live="polite"
-                    className="text-sm text-destructive"
-                  >
-                    {operatorLogin.error?.message || "Invalid operator password."}
-                  </p>
-                ) : null}
-              </form>
-            )}
           </CardContent>
         </Card>
 
@@ -441,18 +366,12 @@ export function IntegrationsPage() {
                   <p className="mt-2 text-xs text-destructive">{integrationStatus.data.error}</p>
                 ) : null}
               </div>
-<ConnectorAvailabilityList authenticated={authenticated} savedRows={connections.data ?? []} />
-              {authenticated ? (
-                <div className="flex flex-wrap gap-3">
-                  <ConnectIntegrationButton platform="google-sheets" authenticated={authenticated} />
-                  <ConnectIntegrationButton platform="google-drive" authenticated={authenticated} />
-                  <ConnectIntegrationButton platform="gmail" authenticated={authenticated} />
-                </div>
-              ) : (
-                <p className="rounded-lg border border-dashed p-3 text-sm text-muted-foreground">
-                  Sign in above to connect or disconnect provider accounts.
-                </p>
-              )}
+<ConnectorAvailabilityList savedRows={connections.data ?? []} />
+              <div className="flex flex-wrap gap-3">
+                <ConnectIntegrationButton platform="google-sheets" authenticated />
+                <ConnectIntegrationButton platform="google-drive" authenticated />
+                <ConnectIntegrationButton platform="gmail" authenticated />
+              </div>
               <div className="space-y-2">
                 {disconnect.isError ? (
                   <div role="alert" aria-live="polite" className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm text-red-700 dark:text-red-400">

@@ -64,6 +64,17 @@ function requireKey(file, env, key, validator) {
   }
 }
 
+function optionalKey(file, env, key, validator) {
+  if (!env.has(key) || env.get(key) === "") return;
+  const value = env.get(key);
+  const result = validator(value);
+  if (result !== true) {
+    fail(file, key, result || "wrong value");
+  } else {
+    pass();
+  }
+}
+
 /**
  * Validate prod env contract for frontend/backend and .gitignore guard.
  */
@@ -80,6 +91,12 @@ async function main() {
     );
     requireKey(frontendFile, env, "VITE_ONE_AUTH_TOKEN_URL", (value) =>
       value.startsWith("/api/") ? true : "wrong format"
+    );
+    requireKey(frontendFile, env, "VITE_CLERK_AUTH_ENABLED", (value) =>
+      value === "true" ? true : "must be 'true' in production"
+    );
+    requireKey(frontendFile, env, "VITE_CLERK_PUBLISHABLE_KEY", (value) =>
+      value.startsWith("pk_live_") ? true : "must start with pk_live_"
     );
   } catch {
     fail(frontendFile, "__file__", "missing");
@@ -99,7 +116,38 @@ async function main() {
     requireKey(backendFile, env, "ALLOWED_ORIGINS", (value) =>
       value.includes("https://manage.mujosaigon.com") ? true : "wrong value"
     );
-    requireKey(backendFile, env, "ONE_CONNECTION_KEY", (value) =>
+    requireKey(backendFile, env, "CLERK_AUTH_ENABLED", (value) =>
+      value === "true" ? true : "must be 'true' in production"
+    );
+    requireKey(backendFile, env, "CLERK_PUBLISHABLE_KEY", (value) =>
+      value.startsWith("pk_live_") ? true : "must start with pk_live_"
+    );
+    requireKey(backendFile, env, "CLERK_SECRET_KEY", (value) =>
+      value.startsWith("sk_live_") ? true : "must start with sk_live_"
+    );
+    const hasOperatorId =
+      (env.get("CLERK_OPERATOR_USER_ID")?.trim().length ?? 0) > 0 ||
+      (env.get("CLERK_OPERATOR_USER_IDS")?.trim().length ?? 0) > 0;
+    if (!hasOperatorId) {
+      fail(backendFile, "CLERK_OPERATOR_USER_ID", "missing CLERK_OPERATOR_USER_ID or CLERK_OPERATOR_USER_IDS");
+    } else {
+      pass();
+    }
+    requireKey(backendFile, env, "PROFILE_CREDENTIALS_ENCRYPTION_KEY", (value) =>
+      /^[0-9a-f]{64}$/i.test(value) ? true : "must be 64 hex chars"
+    );
+    requireKey(backendFile, env, "SYNC_EXTENSION_ORIGIN", (value) =>
+      /^chrome-extension:\/\/[a-p]{32}$/.test(value) ? true : "wrong format"
+    );
+    requireKey(backendFile, env, "SYNC_API_KEYS", (value) => {
+      try {
+        const parsed = JSON.parse(value);
+        return Array.isArray(parsed) && parsed.length > 0 ? true : "must be non-empty JSON array";
+      } catch {
+        return "invalid JSON";
+      }
+    });
+    optionalKey(backendFile, env, "ONE_CONNECTION_KEY", (value) =>
       /^(live::|conn_)/.test(value) ? true : "wrong format"
     );
     requireKey(backendFile, env, "ONE_SECRET_KEY", (value) =>
@@ -108,7 +156,7 @@ async function main() {
     requireKey(backendFile, env, "ONE_API_BASE", (value) =>
       value === "https://api.withone.ai/v1" ? true : "wrong value"
     );
-    requireKey(backendFile, env, "ONE_WEBHOOK_SECRET", (value) =>
+    optionalKey(backendFile, env, "ONE_WEBHOOK_SECRET", (value) =>
       value.startsWith("whsec_") ? true : "wrong format"
     );
     requireKey(backendFile, env, "ONE_AUTHKIT_DEFAULT_IDENTITY_TYPE", (value) =>

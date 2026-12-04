@@ -7,13 +7,6 @@ async function fetchConnections(): Promise<IntegrationConnection[]> {
   return repos.integrations.getConnections();
 }
 
-export function useOperatorSession() {
-  return useQuery({
-    queryKey: ["one", "operator-session"],
-    queryFn: () => repos.integrations.getOperatorSession(),
-  });
-}
-
 export function useAuthGrant(enabled = true) {
   return useQuery<AuthGrant>({
     queryKey: ["one", "auth-grant"],
@@ -23,22 +16,6 @@ export function useAuthGrant(enabled = true) {
     refetchInterval: 4 * 60_000,
     refetchOnWindowFocus: false,
     retry: 0,
-  });
-}
-
-export function useOperatorLogin() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (password: string) => repos.integrations.loginOperator(password),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["one"] }),
-  });
-}
-
-export function useOperatorLogout() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: () => repos.integrations.logoutOperator(),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["one"] }),
   });
 }
 

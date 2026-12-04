@@ -39,13 +39,12 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
-import { Avatar, AvatarFallback } from "@/components/ui/avatar";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
+import { UserButton, useUser } from "@clerk/react";
+
+function ClerkAccount() {
+  const { user } = useUser();
+  return <div className="flex items-center gap-3 px-2 py-2"><UserButton /><div className="min-w-0 text-sm"><div className="truncate font-medium">{user?.fullName || "Operator"}</div><div className="truncate text-xs text-muted-foreground">{user?.primaryEmailAddress?.emailAddress}</div></div></div>;
+}
 
 export function AppSidebar() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
@@ -280,33 +279,7 @@ export function AppSidebar() {
       </SidebarContent>
 
       <SidebarFooter className="border-t border-sidebar-border">
-        <SidebarMenu>
-          <SidebarMenuItem>
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <SidebarMenuButton size="lg" data-testid="user-menu-trigger">
-                  <Avatar className="h-8 w-8">
-                    <AvatarFallback className="bg-harbor text-harbor-foreground text-xs">
-                      RA
-                    </AvatarFallback>
-                  </Avatar>
-                  <div className="flex flex-col text-left">
-                    <span className="text-sm font-medium">Robert Austin</span>
-                    <span className="text-xs text-muted-foreground">
-                      robert@justmanagement.co
-                    </span>
-                  </div>
-                  <ChevronDown className="ml-auto h-4 w-4" />
-                </SidebarMenuButton>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" className="w-56">
-                <DropdownMenuItem>Profile</DropdownMenuItem>
-                <DropdownMenuItem>Settings</DropdownMenuItem>
-                <DropdownMenuItem>Sign out</DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </SidebarMenuItem>
-        </SidebarMenu>
+        {import.meta.env.VITE_CLERK_AUTH_ENABLED === "true" && <ClerkAccount />}
       </SidebarFooter>
       <SidebarRail />
     </Sidebar>

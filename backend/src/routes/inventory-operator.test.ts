@@ -1,4 +1,3 @@
-import { createHmac } from "node:crypto";
 import { once } from "node:events";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -7,6 +6,7 @@ import express from "express";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createInventoryOperatorRouter } from "./inventory-operator";
 import { lockDynamicTitleMutation, lockDynamicTitleRooms, syncDynamicTitlesForRooms } from "../lib/dynamic-room-titles";
+import { createTestClerkOperatorMiddleware } from "../../test/helpers/clerk-test-auth";
 vi.mock("../lib/dynamic-room-titles", () => ({ lockDynamicTitleMutation: vi.fn(), lockDynamicTitleRooms: vi.fn(), syncDynamicTitlesForRooms: vi.fn() }));
 
 const id = "11111111-1111-4111-8111-111111111111";
@@ -21,14 +21,13 @@ const db = {
   listing_room_mappings: { count: vi.fn(), findMany: vi.fn(), updateMany: vi.fn() }, reservation_room_allocations: { count: vi.fn() },
   reservations: { count: vi.fn(), findFirst: vi.fn(), update: vi.fn() }, maintenance_issues: { count: vi.fn() }, guest_requests: { count: vi.fn() }, guests: { count: vi.fn() }, stay_registrations: { count: vi.fn() },
 };
-const app = express(); app.use(express.json()); app.use("/api", createInventoryOperatorRouter(db as unknown as PrismaClient));
-let server: Server; let base: string; let cookie: string;
+const app = express(); app.use(express.json()); app.use(createTestClerkOperatorMiddleware()); app.use("/api", createInventoryOperatorRouter(db as unknown as PrismaClient));
+let server: Server; let base: string;
+const authHeader = { "x-test-clerk-operator": "true" };
 beforeAll(async () => {
   server = app.listen(0, "127.0.0.1"); await once(server, "listening"); base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  process.env.ONE_SESSION_SECRET = "inventory-test-secret";
-  const expiry = String(Date.now() + 60000); cookie = `one_operator_session=${expiry}.${createHmac("sha256", process.env.ONE_SESSION_SECRET).update(expiry).digest("base64url")}`;
 });
-afterAll(async () => { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); delete process.env.ONE_SESSION_SECRET; });
+afterAll(async () => { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); });
 beforeEach(() => {
   vi.resetAllMocks(); db.$transaction.mockImplementation(async (fn: (tx: typeof db) => unknown) => fn(db));
   db.rooms.findUnique.mockResolvedValue(roomRow); db.room_types.findUnique.mockResolvedValue(typeRow);
@@ -36,7 +35,7 @@ beforeEach(() => {
   for (const table of [db.listing_room_mappings, db.reservation_room_allocations, db.reservations, db.maintenance_issues, db.guest_requests, db.guests, db.stay_registrations]) table.count.mockResolvedValue(0);
 });
 function request(path: string, method = "GET", body?: unknown, origin = base) {
-  return fetch(`${base}/api${path}`, { method, headers: { cookie, origin, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  return fetch(`${base}/api${path}`, { method, headers: { ...authHeader, origin, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
 }
 describe("inventory operator", () => {
   it("guards and validates bulk status updates before accessing inventory", async () => {
@@ -72,12 +71,12 @@ describe("inventory operator", () => {
     expect((await request("/rooms", "POST", {}, "https://evil.example")).status).toBe(403);
   });
   it("permits a configured frontend origin but not an unconfigured origin", async () => {
-    const configuredApp = express(); configuredApp.use(express.json());
+    const configuredApp = express(); configuredApp.use(express.json()); configuredApp.use(createTestClerkOperatorMiddleware());
     configuredApp.use("/api", createInventoryOperatorRouter(db as unknown as PrismaClient, origin => origin === "https://frontend.example"));
     const listener = configuredApp.listen(0, "127.0.0.1"); await once(listener, "listening");
     const url = `http://127.0.0.1:${(listener.address() as AddressInfo).port}/api/rooms`;
     try {
-      const send = (origin: string) => fetch(url, { method: "POST", headers: { cookie, origin, "content-type": "application/json" }, body: "{}" });
+      const send = (origin: string) => fetch(url, { method: "POST", headers: { ...authHeader, origin, "content-type": "application/json" }, body: "{}" });
       expect((await send("https://frontend.example")).status).toBe(400);
       expect((await send("https://evil.example")).status).toBe(403);
     } finally { await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve())); }

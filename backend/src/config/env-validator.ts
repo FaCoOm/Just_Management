@@ -35,27 +35,47 @@ export function validateEnv(): EnvValidationReport {
     }
   }
 
-  // 2. recommended Integration Configuration (WithOne Unified API)
+  // 2. Clerk Operator Authentication & Credentials Encryption
+  const clerkMode = process.env.CLERK_AUTH_ENABLED;
+  const hasOperatorAllowlist = Boolean(
+    process.env.CLERK_OPERATOR_USER_ID?.trim() || process.env.CLERK_OPERATOR_USER_IDS?.trim()
+  );
+  if (clerkMode === "false" && process.env.NODE_ENV === "production") {
+    warnings.push("CLERK_AUTH_ENABLED=false is ignored in production; private /api/* routes will return 503.");
+  } else if (clerkMode !== "true") {
+    missingRecommended.push("CLERK_AUTH_ENABLED");
+  } else {
+    if (!process.env.CLERK_PUBLISHABLE_KEY?.trim()) {
+      missingRecommended.push("CLERK_PUBLISHABLE_KEY");
+    }
+    if (!process.env.CLERK_SECRET_KEY?.trim()) {
+      missingRecommended.push("CLERK_SECRET_KEY");
+    }
+    if (!hasOperatorAllowlist) {
+      missingRecommended.push("CLERK_OPERATOR_USER_ID (or CLERK_OPERATOR_USER_IDS)");
+    }
+  }
+  if (!process.env.PROFILE_CREDENTIALS_ENCRYPTION_KEY?.trim()) {
+    missingRecommended.push("PROFILE_CREDENTIALS_ENCRYPTION_KEY");
+  }
+
+  // 3. Recommended Integration Configuration (WithOne Unified API)
   if (!process.env.ONE_CONNECTION_KEY) {
-    missingRecommended.push("ONE_CONNECTION_KEY");
     warnings.push(
-      "ONE_CONNECTION_KEY is not configured. Endpoints checking /api/integrations/status will return a disconnected status."
+      "ONE_CONNECTION_KEY is not set; WithOne will rely on stored AuthKit connections unless configured."
     );
   }
   if (!process.env.ONE_SECRET_KEY || process.env.ONE_SECRET_KEY === "sk_live_replace_me") {
     missingRecommended.push("ONE_SECRET_KEY");
   }
   if (!process.env.ONE_WEBHOOK_SECRET || process.env.ONE_WEBHOOK_SECRET === "whsec_replace_me") {
-    missingRecommended.push("ONE_WEBHOOK_SECRET");
-  }
-  if (!process.env.ONE_OPERATOR_PASSWORD) {
-    missingRecommended.push("ONE_OPERATOR_PASSWORD");
+    warnings.push("ONE_WEBHOOK_SECRET is not set; incoming WithOne webhooks will fail verification.");
   }
   if (!process.env.ONE_SESSION_SECRET) {
     missingRecommended.push("ONE_SESSION_SECRET");
   }
 
-  // 3. Recommended Ingest Configuration (Google Services)
+  // 4. Recommended Ingest Configuration (Google Services)
   const sheetsProvider = process.env.INGEST_SHEETS_PROVIDER || "withone";
   if (sheetsProvider === "google-sheets-direct") {
     const serviceAccountFile = process.env.GOOGLE_SERVICE_ACCOUNT_FILE || process.env.GOOGLE_APPLICATION_CREDENTIALS;
@@ -75,10 +95,11 @@ export function validateEnv(): EnvValidationReport {
     }
   }
 
-  // 4. Print Status Dashboard
+  // 5. Print Status Dashboard
   console.log(`📡 Server Port:        ${process.env.PORT || 3001}`);
   console.log(`🔌 Database Status:    ${process.env.DATABASE_URL ? "🟢 Configured" : "🔴 MISSING"}`);
-  console.log(`🔗 WithOne Keys:       ${process.env.ONE_CONNECTION_KEY ? "🟢 Configured" : "🟡 Not Set"}`);
+  console.log(`🔐 Clerk Auth:         ${clerkMode === "true" && hasOperatorAllowlist ? "🟢 Enabled" : clerkMode === "false" ? "🟡 Disabled (non-prod)" : "🔴 Incomplete"}`);
+  console.log(`🔗 WithOne Secret:     ${process.env.ONE_SECRET_KEY && process.env.ONE_SECRET_KEY !== "sk_live_replace_me" ? "🟢 Configured" : "🟡 Not Set"}`);
   console.log(`📊 Ingestion Mode:     ${sheetsProvider === "google-sheets-direct" ? "Google Sheets Direct (Service Account)" : "WithOne Passthrough"}`);
   console.log(`📁 Import Directory:   ${process.env.M_MANAGEMENT_IMPORT_ROOT || process.env.M_MANAGEMENT_WATCH_DIR || "Not Active"}`);
 

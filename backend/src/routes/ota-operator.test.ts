@@ -1,4 +1,3 @@
-import { createHmac } from "node:crypto";
 import { once } from "node:events";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -7,6 +6,7 @@ import express from "express";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createOtaOperatorRouter } from "./ota-operator";
 import { processListingSync } from "../ingest/services/listings";
+import { createTestClerkOperatorMiddleware } from "../../test/helpers/clerk-test-auth";
 
 vi.mock("../ingest/services/listings", () => ({ processListingSync: vi.fn() }));
 
@@ -22,22 +22,20 @@ const db = {
 };
 db.$transaction.mockImplementation(async (fn: (tx: typeof db) => unknown) => fn(db));
 const trustedOrigin = "https://frontend.example";
-const app = express(); app.use(express.json()); app.use("/api", createOtaOperatorRouter(db as unknown as PrismaClient, origin => origin === trustedOrigin));
+const app = express(); app.use(express.json()); app.use(createTestClerkOperatorMiddleware()); app.use("/api", createOtaOperatorRouter(db as unknown as PrismaClient, origin => origin === trustedOrigin));
 app.get("/api/rooms", (_req, res) => { res.json({ reached: "legacy" }); });
 app.post("/api/sync/v1/ingest/listings", (req, res) => {
   if (req.get("x-sync-api-key") !== "test-key") { res.status(401).end(); return; }
   res.json({ reached: "sync" });
 });
 let server: Server;
-let base: string; let cookie: string;
+let base: string;
+const authHeader = { "x-test-clerk-operator": "true" };
 beforeAll(async () => {
   server = app.listen(0, "127.0.0.1");
   await once(server, "listening"); base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  process.env.ONE_SESSION_SECRET = "operator-test-secret";
-  const expiry = String(Date.now() + 60000);
-  cookie = `one_operator_session=${expiry}.${createHmac("sha256", process.env.ONE_SESSION_SECRET).update(expiry).digest("base64url")}`;
 });
-afterAll(() => { server.close(); delete process.env.ONE_SESSION_SECRET; });
+afterAll(() => { server.close(); });
 function request(path: string, options: RequestInit = {}) { return fetch(`${base}/api${path}`, options); }
 
 describe("OTA operator endpoints", () => {
@@ -52,12 +50,12 @@ describe("OTA operator endpoints", () => {
       expect((await request(path, { method })).status).toBe(401);
     }
   });
-  it("enforces cookie and same-origin mutation guard", async () => {
+  it("enforces operator session and same-origin mutation guard", async () => {
     expect((await request("/otas/mappings")).status).toBe(401);
-    const response = await request(`/channel-listings/${listingId}/mappings`, { method: "PUT", headers: { cookie, origin: "https://evil.example", "content-type": "application/json" }, body: "{}" });
+    const response = await request(`/channel-listings/${listingId}/mappings`, { method: "PUT", headers: { ...authHeader, origin: "https://evil.example", "content-type": "application/json" }, body: "{}" });
     expect(response.status).toBe(403); expect(await response.json()).toEqual({ error: "OPERATOR_ORIGIN_DENIED" });
-    expect((await request(`/channel-listings/${listingId}/aliases`, { method: "POST", headers: { cookie, "content-type": "application/json" }, body: '{}' })).status).toBe(403);
-    expect((await request(`/channel-listings/${listingId}/aliases`, { method: "POST", headers: { cookie, origin: trustedOrigin, "content-type": "application/json" }, body: '{}' })).status).toBe(400);
+    expect((await request(`/channel-listings/${listingId}/aliases`, { method: "POST", headers: { ...authHeader, "content-type": "application/json" }, body: '{}' })).status).toBe(403);
+    expect((await request(`/channel-listings/${listingId}/aliases`, { method: "POST", headers: { ...authHeader, origin: trustedOrigin, "content-type": "application/json" }, body: '{}' })).status).toBe(400);
   });
   it("uses the database UUID for the lock for differently cased URL IDs", async () => {
     const canonical = "abcdefab-cdef-4abc-8abc-abcdefabcdef";
@@ -65,7 +63,7 @@ describe("OTA operator endpoints", () => {
     db.listing_room_mappings.findMany.mockResolvedValue([]);
     db.$executeRaw.mockClear();
     for (const id of [canonical, canonical.toUpperCase()]) {
-      const response = await request(`/channel-listings/${id}/mappings`, { method: "PUT", headers: { cookie, origin: trustedOrigin, "content-type": "application/json" }, body: JSON.stringify({ mappingVersion: "0".repeat(64), mappings: [] }) });
+      const response = await request(`/channel-listings/${id}/mappings`, { method: "PUT", headers: { ...authHeader, origin: trustedOrigin, "content-type": "application/json" }, body: JSON.stringify({ mappingVersion: "0".repeat(64), mappings: [] }) });
       expect(response.status).toBe(409);
     }
     const listingLocks = db.$executeRaw.mock.calls.filter(call => call[1] === `ota-mapping:${canonical}`);
@@ -75,11 +73,11 @@ describe("OTA operator endpoints", () => {
   });
   it("returns versioned mappings and rejects stale writes and missing rooms", async () => {
     db.channel_listings.findMany.mockResolvedValue([{ id: listingId, provider_listing_id: "12345", title: "Test", internal_name: null, listing_type: "home", status: "listed", public_url: null, host_editor_url: null, last_synced_at: null, external_account: { id: listingId, account_key: "main", display_name: "Main" }, listing_room_mappings: [], channel_listing_aliases: [] }]);
-    const get = await request("/otas/mappings", { headers: { cookie } });
+    const get = await request("/otas/mappings", { headers: authHeader });
     const result = await get.json() as { listings: Array<{ mappingVersion: string }> };
     const version = result.listings[0].mappingVersion;
     db.channel_listings.findUnique.mockResolvedValue({ id: listingId }); db.listing_room_mappings.findMany.mockResolvedValue([]);
-    const put = (v: string) => request(`/channel-listings/${listingId}/mappings`, { method: "PUT", headers: { cookie, origin: base, "content-type": "application/json" }, body: JSON.stringify({ mappingVersion: v, mappings: [{ roomId, role: "full_occupancy" }] }) });
+    const put = (v: string) => request(`/channel-listings/${listingId}/mappings`, { method: "PUT", headers: { ...authHeader, origin: base, "content-type": "application/json" }, body: JSON.stringify({ mappingVersion: v, mappings: [{ roomId, role: "full_occupancy" }] }) });
     expect((await put("0".repeat(64))).status).toBe(409);
     db.rooms.count.mockImplementation(async ({ where }: { where: { is_active?: boolean } }) => where.is_active ? 0 : 1);
     const inactive = await put(version);
@@ -104,14 +102,14 @@ describe("OTA operator endpoints", () => {
   });
   it("limits sync data to selected non-payload fields", async () => {
     db.sync_runs.findMany.mockResolvedValue([]); db.sync_runs.findUnique.mockResolvedValue({ id: listingId, endpoint: "/api/ingest/listings", source_account: "main" }); db.sync_dead_letters.findMany.mockResolvedValue([]);
-    expect((await request("/sync-runs", { headers: { cookie } })).status).toBe(200);
-    expect((await request(`/sync-runs/${listingId}/dead-letters`, { headers: { cookie } })).status).toBe(200);
+    expect((await request("/sync-runs", { headers: authHeader })).status).toBe(200);
+    expect((await request(`/sync-runs/${listingId}/dead-letters`, { headers: authHeader })).status).toBe(200);
     expect(db.sync_dead_letters.findMany.mock.calls[0][0].select).not.toHaveProperty("normalized_payload");
   });
   it("suggests rooms from active database inventory, not the static catalog", async () => {
     db.properties.findMany.mockResolvedValue([{ slug: "ll", rooms: [{ room_number: "42", room_name: "Operator room" }] }]);
     db.channel_listings.findMany.mockResolvedValue([{ id: listingId, provider_listing_id: "123", title: "Test", internal_name: "LL - Operator room", listing_type: "home", status: "listed", public_url: null, host_editor_url: null, last_synced_at: null, external_account: { id: listingId, account_key: "main", display_name: "Main" }, listing_room_mappings: [], channel_listing_aliases: [] }]);
-    const response = await request("/otas/mappings", { headers: { cookie } });
+    const response = await request("/otas/mappings", { headers: authHeader });
     expect((await response.json()).listings[0].suggestion).toMatchObject({ propertySlug: "ll", roomNumbers: ["42"] });
     expect(db.properties.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: { status: "active" }, select: expect.objectContaining({ rooms: expect.objectContaining({ where: { is_active: true, archived_at: null } }) }) }));
   });
@@ -126,7 +124,7 @@ describe("OTA operator endpoints", () => {
     db.external_accounts.findFirst.mockResolvedValue({ id: roomId });
     db.channel_listings.findUnique.mockResolvedValueOnce(null).mockResolvedValue({ id: listingId, external_account_id: roomId, last_synced_at: null });
     db.channel_listings.create.mockResolvedValue({ id: listingId, external_account_id: roomId, last_synced_at: null });
-    const headers = { cookie, origin: trustedOrigin, "content-type": "application/json" };
+    const headers = { ...authHeader, origin: trustedOrigin, "content-type": "application/json" };
     expect((await request(`/sync-dead-letters/${listingId}/prepare`, { method: "POST" })).status).toBe(401);
     expect((await request(`/sync-dead-letters/${listingId}/prepare`, { method: "POST", headers: { ...headers, origin: "https://evil.example" } })).status).toBe(403);
     const prepared = await request(`/sync-dead-letters/${deadLetterId}/prepare`, { method: "POST", headers });
@@ -163,7 +161,7 @@ describe("OTA operator endpoints", () => {
     db.sync_dead_letters.findMany.mockImplementation(async ({ where, take }: { where: { id?: { gt: string }; failure_code: { in: string[] }; sync_run: { source_account: string; endpoint: { in: string[] } } }; take: number }) => stored.filter(letter =>
       where.sync_run.source_account === letter.sync_run.source_account && where.sync_run.endpoint.in.includes(letter.sync_run.endpoint) &&
       where.failure_code.in.includes(letter.failure_code) && (!where.id || letter.id > where.id.gt)).sort((a, b) => a.id.localeCompare(b.id)).slice(0, take));
-    const headers = { cookie, origin: trustedOrigin, "content-type": "application/json" };
+    const headers = { ...authHeader, origin: trustedOrigin, "content-type": "application/json" };
     const prepare = () => request(`/sync-dead-letters/${deadLetterId}/prepare`, { method: "POST", headers });
     expect((await prepare()).status).toBe(409);
     expect(db.sync_dead_letters.findMany.mock.calls.at(-1)?.[0].where).toMatchObject({
@@ -231,7 +229,7 @@ describe("OTA operator endpoints", () => {
   it("reactivates existing aliases and confines changes to the listing", async () => {
     db.channel_listings.findUnique.mockResolvedValue({ external_account_id: roomId });
     db.channel_listing_aliases.upsert.mockResolvedValue({ id: roomId, alias_value: "Old title", alias_type: "manual", status: "active" });
-    const headers = { cookie, origin: base, "content-type": "application/json" };
+    const headers = { ...authHeader, origin: base, "content-type": "application/json" };
     const created = await request(`/channel-listings/${listingId}/aliases`, { method: "POST", headers, body: JSON.stringify({ value: "Old title" }) });
     expect(created.status).toBe(201);
     expect(db.channel_listing_aliases.upsert).toHaveBeenCalledWith(expect.objectContaining({ update: { status: "active", archived_at: null } }));

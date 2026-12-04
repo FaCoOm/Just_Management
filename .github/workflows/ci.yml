@@ -19,6 +19,7 @@ env:
   VITE_TRACK: B
   VITE_TRACK_B_API_URL: ""
   VITE_ONE_AUTH_TOKEN_URL: /api/one/auth-token
+  VITE_CLERK_AUTH_ENABLED: "false"
 
 jobs:
   frontend:

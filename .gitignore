@@ -56,3 +56,5 @@ backend/imports/
 .firecrawl/
 .omo
 .ag-kit-backups/
+OmO-session-*.html
+hostinger-runtime-logs.md

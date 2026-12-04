@@ -40,6 +40,7 @@ import { registerFolioRoutes } from "./routes/folios";
 import { createDiningEvent } from "./services/dining-event-service";
 import { createStaff } from "./services/staff-service";
 import { lockActiveReservationRoom } from "./services/reservation-room";
+import { createPrivateApiBoundary } from "./operator-auth";
 
 const app = express();
 
@@ -142,7 +143,22 @@ app.use(
   })
 );
 app.use(compression() as unknown as express.RequestHandler);
-app.use(express.json({ limit: "1mb" }));
+app.use((req, res, next) => {
+  if (req.method === "POST" && req.path === "/api/one/webhook") { next(); return; }
+  express.json({ limit: "1mb" })(req, res, next);
+});
+app.use("/api", createPrivateApiBoundary());
+app.get("/api/auth/me", (_req, res) => {
+  if (res.locals.clerkOperator !== true) {
+    res.status(401).json({ error: "operator authentication required" });
+    return;
+  }
+  res.status(200).json({
+    authenticated: true,
+    userId: (res.locals.clerkUserId as string | undefined) ?? null,
+    authMode: process.env.CLERK_AUTH_ENABLED === "false" ? "disabled" : "clerk",
+  });
+});
 app.use("/api", createOtaOperatorRouter(prisma, isAllowedOrigin));
 app.use("/api", createOtaProfilesRouter(prisma, isAllowedOrigin));
 app.use("/api/inventory", createInventoryOperatorRouter(prisma, isAllowedOrigin));
@@ -1280,12 +1296,17 @@ app.get("/api/rates", asyncHandler(async (req, res) => {
 // =============================================================================
 
 const distPath = path.resolve(__dirname, "../../dist");
-app.use(express.static(distPath, { index: false, maxAge: "1h" }));
+app.use(
+  "/assets",
+  express.static(path.join(distPath, "assets"), { index: false, maxAge: "1y", immutable: true })
+);
+app.use(express.static(distPath, { index: false, maxAge: "1d" }));
 app.get("*", (req, res, next) => {
   if (req.path.startsWith("/api/") || req.path === "/health") {
     next();
     return;
   }
+  res.setHeader("Cache-Control", "no-cache");
   res.sendFile(path.join(distPath, "index.html"), (err) => {
     if (err) next(err);
   });

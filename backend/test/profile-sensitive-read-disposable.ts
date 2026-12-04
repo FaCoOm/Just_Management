@@ -1,30 +1,43 @@
 import assert from "node:assert/strict";
-import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { PrismaClient } from "@prisma/client";
 import express from "express";
 import { runDisposableVerification } from "../scripts/verify-ingestion-disposable";
+import { createPrivateApiBoundary } from "../src/operator-auth";
 import { createOtaProfilesRouter } from "../src/routes/ota-profiles";
 import { registerSyncRoutes } from "../src/sync/routes";
+import { createClerkTestFixture } from "./helpers/clerk-test-auth";
 
 async function main() {
   await runDisposableVerification(async () => {
     const db = new PrismaClient();
-    const secret = randomBytes(32).toString("hex");
     const scopedKey = randomBytes(32).toString("hex");
     const ordinaryKey = randomBytes(32).toString("hex");
     const previousKey = process.env.PROFILE_CREDENTIALS_ENCRYPTION_KEY;
     const previousKeys = process.env.PROFILE_CREDENTIALS_PREVIOUS_KEYS;
-    const previousSession = process.env.ONE_SESSION_SECRET;
+    const previousClerk = {
+      CLERK_AUTH_ENABLED: process.env.CLERK_AUTH_ENABLED,
+      CLERK_OPERATOR_USER_ID: process.env.CLERK_OPERATOR_USER_ID,
+      CLERK_PUBLISHABLE_KEY: process.env.CLERK_PUBLISHABLE_KEY,
+      CLERK_SECRET_KEY: process.env.CLERK_SECRET_KEY,
+      CLERK_JWT_KEY: process.env.CLERK_JWT_KEY,
+    };
+    const fixture = createClerkTestFixture("user_disposable_operator");
     process.env.PROFILE_CREDENTIALS_ENCRYPTION_KEY = randomBytes(32).toString("hex");
     delete process.env.PROFILE_CREDENTIALS_PREVIOUS_KEYS;
-    process.env.ONE_SESSION_SECRET = secret;
+    process.env.CLERK_AUTH_ENABLED = "true";
+    process.env.CLERK_OPERATOR_USER_ID = fixture.operatorUserId;
+    process.env.CLERK_PUBLISHABLE_KEY = fixture.publishableKey;
+    process.env.CLERK_SECRET_KEY = fixture.secretKey;
+    process.env.CLERK_JWT_KEY = fixture.jwtKey;
     const app = express();
     app.use("/api/sync/v1", registerSyncRoutes(db, () => {}, { origin: `chrome-extension://${"a".repeat(32)}`, credentials: [
       { key: scopedKey, scopes: ["ingest:listing-profiles", "profiles:sensitive"], sourceAccounts: ["fixture"] },
       { key: ordinaryKey, scopes: ["ingest:listing-profiles"], sourceAccounts: ["fixture"] },
     ] }));
+    app.use("/api", createPrivateApiBoundary());
     app.use("/api", createOtaProfilesRouter(db, () => false));
     const server = app.listen(0, "127.0.0.1");
     try {
@@ -48,10 +61,9 @@ async function main() {
       assert.equal(allowed.status, 200);
       assert.equal(allowed.headers.get("cache-control"), "no-store");
       assert.deepEqual(await allowed.json(), { schemaVersion: 1, credentials: { wifiPass: credential } });
-      const expiry = String(Date.now() + 60_000);
-      const cookie = `one_operator_session=${expiry}.${createHmac("sha256", secret).update(expiry).digest("base64url")}`;
+      const authorization = `Bearer ${fixture.signToken()}`;
       for (const path of [`/api/otas/profiles/${profile.id}`, `/api/otas/profiles/${profile.id}/revisions`, "/api/otas/profiles"]) {
-        const response = await fetch(base + path, { headers: { cookie } });
+        const response = await fetch(base + path, { headers: { Authorization: authorization } });
         assert.equal(response.status, 200);
         const body = await response.text();
         assert.ok(!body.includes(credential) && !body.includes("wifiPass") && !body.includes("credentials"));
@@ -60,7 +72,15 @@ async function main() {
     } finally {
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
       await db.$disconnect();
-      for (const [key, value] of [["PROFILE_CREDENTIALS_ENCRYPTION_KEY", previousKey], ["PROFILE_CREDENTIALS_PREVIOUS_KEYS", previousKeys], ["ONE_SESSION_SECRET", previousSession]] as const) {
+      for (const [key, value] of [
+        ["PROFILE_CREDENTIALS_ENCRYPTION_KEY", previousKey],
+        ["PROFILE_CREDENTIALS_PREVIOUS_KEYS", previousKeys],
+        ["CLERK_AUTH_ENABLED", previousClerk.CLERK_AUTH_ENABLED],
+        ["CLERK_OPERATOR_USER_ID", previousClerk.CLERK_OPERATOR_USER_ID],
+        ["CLERK_PUBLISHABLE_KEY", previousClerk.CLERK_PUBLISHABLE_KEY],
+        ["CLERK_SECRET_KEY", previousClerk.CLERK_SECRET_KEY],
+        ["CLERK_JWT_KEY", previousClerk.CLERK_JWT_KEY],
+      ] as const) {
         if (value === undefined) delete process.env[key]; else process.env[key] = value;
       }
     }

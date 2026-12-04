@@ -11,7 +11,7 @@ import {
 import type { Property, Reservation, Room } from "@/types/database";
 
 type CellStatus = "vacant" | "arriving" | "occupied" | "departing";
-const DEFAULT_RANGE_DAYS = 45;
+const DEFAULT_RANGE_DAYS = 14;
 const FULL_RANGE_DAYS = 396;
 
 interface RoomCalendarPanelProps {

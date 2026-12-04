@@ -1,9 +1,9 @@
 import fs from "fs";
 import path from "path";
-import { createHmac, randomBytes } from "node:crypto";
 import { fork } from "child_process";
 import { createRequire } from "module";
 import { PrismaClient } from "@prisma/client";
+import { createClerkTestFixture } from "../test/helpers/clerk-test-auth";
 import { runDisposableVerification } from "./verify-ingestion-disposable";
 import { abortOnChildExit, shutdownChild, waitForOwnedServer } from "./verify-ingestion-server";
 
@@ -14,19 +14,13 @@ let serverAlive = false;
 let serverAbort: AbortController;
 const TSX_CLI = createRequire(import.meta.url).resolve("tsx/cli");
 const GOOGLE_SHEETS_VERIFY_ID = process.env.GOOGLE_SHEETS_SPREADSHEET_ID;
-const VERIFY_SESSION_SECRET = `verify-ingest-${randomBytes(32).toString("hex")}`;
 const VERIFY_ORIGIN = "http://127.0.0.1:5173";
-
-function createOperatorSessionCookie(secret: string, ttlMs = 15 * 60 * 1000): string {
-  const expiresAt = String(Date.now() + ttlMs);
-  const signature = createHmac("sha256", secret).update(expiresAt).digest("base64url");
-  return `one_operator_session=${expiresAt}.${signature}`;
-}
+const CLERK_FIXTURE = createClerkTestFixture("user_verify_ingest_operator");
 
 function getIngestAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
   return {
     Origin: VERIFY_ORIGIN,
-    Cookie: createOperatorSessionCookie(VERIFY_SESSION_SECRET),
+    Authorization: `Bearer ${CLERK_FIXTURE.signToken()}`,
     ...extra,
   };
 }
@@ -123,7 +117,11 @@ async function runVerification(allowDbWrites: boolean) {
       HOME: process.env.HOME,
       DATABASE_URL: process.env.DATABASE_URL,
       PORT: "0",
-      ONE_SESSION_SECRET: VERIFY_SESSION_SECRET,
+      CLERK_AUTH_ENABLED: "true",
+      CLERK_OPERATOR_USER_ID: CLERK_FIXTURE.operatorUserId,
+      CLERK_PUBLISHABLE_KEY: CLERK_FIXTURE.publishableKey,
+      CLERK_SECRET_KEY: CLERK_FIXTURE.secretKey,
+      CLERK_JWT_KEY: CLERK_FIXTURE.jwtKey,
       INGEST_SHEETS_PROVIDER: "withone",
       INGEST_PIPELINE_ENABLED: "false",
       INGEST_VERIFICATION_ISOLATED: "true",

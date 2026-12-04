@@ -1,10 +1,10 @@
-import { createHmac } from "node:crypto";
 import { type AddressInfo } from "node:net";
 import express from "express";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { type PrismaClient } from "@prisma/client";
 import { requireIngestOperatorSession, type SyncConfig } from "./auth";
 import { registerSyncRoutes } from "./routes";
+import { createTestClerkOperatorMiddleware } from "../../test/helpers/clerk-test-auth";
 
 const key = "a".repeat(32);
 const origin = `chrome-extension://${"a".repeat(32)}`;
@@ -35,6 +35,7 @@ const db = {
 };
 const config: SyncConfig = { origin, credentials: [{ key, scopes: ["ingest:listings", "operations:read", "guest-requests:write"], sourceAccounts: ["account-a"] }] };
 const app = express();
+app.use(createTestClerkOperatorMiddleware());
 app.use("/api/sync/v1", registerSyncRoutes(db as unknown as PrismaClient, router => {
   router.post("/ingest/listings", (_req, res) => { res.json({ accepted: true }); });
 }, config));
@@ -94,18 +95,10 @@ describe("sync boundary and operations", () => {
     expect(db.reservations.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ reservation_external_refs: { some: { channel: { slug: "airbnb" }, external_account: { account_key: "account-a" } } } }) }));
   });
 
-  it("protects legacy ingest with a signed operator session", async () => {
-    const original = process.env.ONE_SESSION_SECRET;
-    process.env.ONE_SESSION_SECRET = "test-session-secret";
-    try {
-      expect((await fetch(`${base}/api/ingest/pipeline/status`)).status).toBe(401);
-      const expires = String(Date.now() + 60000);
-      const signature = createHmac("sha256", process.env.ONE_SESSION_SECRET).update(expires).digest("base64url");
-      expect((await fetch(`${base}/api/ingest/pipeline/status`, { headers: { Cookie: `one_operator_session=${expires}.${signature}` } })).status).toBe(200);
-      expect((await fetch(`${base}/api/ingest/pipeline/status`, { headers: { Cookie: `one_operator_session=${expires}.invalid` } })).status).toBe(401);
-    } finally {
-      if (original === undefined) delete process.env.ONE_SESSION_SECRET; else process.env.ONE_SESSION_SECRET = original;
-    }
+  it("protects ingest routes with Clerk operator authorization and rejects legacy cookies", async () => {
+    expect((await fetch(`${base}/api/ingest/pipeline/status`)).status).toBe(401);
+    expect((await fetch(`${base}/api/ingest/pipeline/status`, { headers: { Cookie: "one_operator_session=123.invalid" } })).status).toBe(401);
+    expect((await fetch(`${base}/api/ingest/pipeline/status`, { headers: { "x-test-clerk-operator": "true" } })).status).toBe(200);
   });
 
   it("supports idempotent guest-request creation, replay, mismatch conflict, and validation", async () => {

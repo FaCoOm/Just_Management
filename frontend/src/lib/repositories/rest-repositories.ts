@@ -107,9 +107,45 @@ export async function proposeBrowserTitle(input: { sourceAccount: string; listin
 
 // Use the global fetch API (Node 18+ or browser).
 // In Vite dev, calls are proxied; in production, point at the deployed API.
-const apiFetch: FetchFn = (...args) => fetch(...args);
+let getAccessToken: (() => Promise<string | null>) | undefined;
 
-function apiUrl(path: string): string {
+export function setAccessTokenGetter(getter: (() => Promise<string | null>) | undefined) {
+  getAccessToken = getter;
+}
+
+export const apiFetch: FetchFn = async (input, init) => {
+  const token = await getAccessToken?.();
+  if (!token) return init === undefined ? fetch(input) : fetch(input, init);
+  const target = new URL(input instanceof Request ? input.url : input.toString(), window.location.href);
+  const apiOrigin = new URL(import.meta.env.VITE_TRACK_B_API_URL || window.location.origin, window.location.href).origin;
+  if (target.origin !== apiOrigin) throw new Error("Refusing to send credentials to an unconfigured API origin");
+  const buildInit = (bearer: string): RequestInit => {
+    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+    headers.set("Authorization", `Bearer ${bearer}`);
+    return { ...init, headers, credentials: init?.credentials ?? "include" };
+  };
+  const response = await fetch(input, buildInit(token));
+  if (response.status === 401 && !(input instanceof Request)) {
+    const refreshedToken = await getAccessToken?.();
+    if (refreshedToken && refreshedToken !== token) {
+      return fetch(input, buildInit(refreshedToken));
+    }
+  }
+  return response;
+};
+
+export async function downloadTaxExport(url: string): Promise<void> {
+  const response = await apiFetch(url);
+  if (!response.ok) throw new Error(`Download failed (${response.status})`);
+  const objectUrl = URL.createObjectURL(await response.blob());
+  const link = document.createElement("a");
+  link.href = objectUrl;
+  link.download = "tax-export.xlsx";
+  link.click();
+  URL.revokeObjectURL(objectUrl);
+}
+
+export function apiUrl(path: string): string {
   const base = import.meta.env.VITE_TRACK_B_API_URL ?? "";
   return `${base}${path}`;
 }
@@ -533,29 +569,6 @@ const taxExportRepo: TaxExportRepository = {
 const integrationRepo: IntegrationRepository = {
   async getStatus() {
     return getJson("/api/integrations/status");
-  },
-  async getOperatorSession() {
-    return getJson("/api/one/operator-session");
-  },
-  async loginOperator(password) {
-    const res = await apiFetch(apiUrl("/api/one/operator-session"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password }),
-    });
-    if (!res.ok) {
-      if (res.status === 401) {
-        throw new Error("Invalid operator password.");
-      }
-      if (res.status === 500) {
-        throw new Error("Server error or CORS rejection. Please check backend configuration.");
-      }
-      throw new Error(`Authentication failed (${res.status}).`);
-    }
-  },
-  async logoutOperator() {
-    const res = await apiFetch(apiUrl("/api/one/operator-session"), { method: "DELETE" });
-    if (!res.ok) throw new Error(`Logout failed: ${res.status}`);
   },
   async mintAuthGrant() {
     const res = await apiFetch(apiUrl("/api/one/auth-grant"), {
