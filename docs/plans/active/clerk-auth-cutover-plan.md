@@ -166,7 +166,7 @@ Browser (SPA) ──[Authorization: Bearer <Clerk JWT>]──► Express createP
      - `INGEST_PIPELINE_ENABLED=false`, `M_MANAGEMENT_LISTINGS_CREATE_INVENTORY=false`
    - **Important Runtime Check:** Ensure Hostinger runs `node:22.x` (`>=20.9.0` required by Clerk SDKs), builds with repo-root `npm run build`, and starts `node backend/dist/index.js` (`npm run start`). (Also bump `Dockerfile` base image from `node:20-alpine` to `node:22-alpine` if Docker is used later.)
 
-3. **Update [`docs/deployment-guide.md`](../deployment-guide.md) (or move into `docs/guides/deployment/` per `docs/README.md`):**
+3. **Update [`docs/guides/deployment/deployment-guide.md`](../../guides/deployment/deployment-guide.md) (consolidated under `docs/guides/deployment/` per `docs/README.md`):**
    - Replace `GET /api/health` reference with actual routes (`GET /health` or `GET /api/one/operator-session` / `GET /api/auth/me`, noting `/api/health` returns `404`).
    - Replace `"Settings"` with **"Administration -> Integrations"**.
    - Document the required `CLERK_*` / `VITE_CLERK_*` variables and confirm all 23 Prisma migrations are already synced.
