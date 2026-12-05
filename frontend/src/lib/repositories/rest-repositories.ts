@@ -26,7 +26,7 @@ import type {
   StaffRepository,
   TaxExportRepository,
 } from "./types";
-import type { ReservationCreateInput, RoomStatus } from "@/types/database";
+import type { ReservationCreateInput, ReservationUpdateInput, RoomStatus } from "@/types/database";
 import type { InventoryAdapter, InventoryRoom, InventoryRoomType, RoomDependencyPreflight } from "@/components/rooms/inventory-adapter";
 
 type FetchFn = typeof fetch;
@@ -324,6 +324,9 @@ const roomRepo: RoomRepository = {
 const reservationRepo: ReservationRepository = {
   async create(input: ReservationCreateInput) {
     return postJson("/api/reservations", input);
+  },
+  async update(id: string, input: ReservationUpdateInput) {
+    return patchJson(`/api/reservations/${encodeURIComponent(id)}`, input);
   },
   async getAll() {
     return getJson("/api/reservations");

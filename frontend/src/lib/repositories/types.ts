@@ -18,6 +18,7 @@ import type {
   OccupancySeriesPoint,
   Reservation,
   ReservationCreateInput,
+  ReservationUpdateInput,
   ReservationStatus,
   RoomStatus,
   StayExperience,
@@ -390,6 +391,7 @@ export interface RoomRepository extends Repository<Room> {
 // Reservation repository
 export interface ReservationRepository extends Repository<Reservation> {
   create(input: ReservationCreateInput): Promise<Reservation>;
+  update(id: string, input: ReservationUpdateInput): Promise<Reservation>;
   getByPropertyId(propertyId: string): Promise<Reservation[]>;
   getByDateRange(startDate: string, endDate: string): Promise<Reservation[]>;
   getByStatus(statuses: ReservationStatus[]): Promise<Reservation[]>;

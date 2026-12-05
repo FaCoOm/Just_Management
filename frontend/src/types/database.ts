@@ -37,6 +37,16 @@ export type ReservationStatus =
   | "cancelled"
   | "no_show";
 
+export type DirectBookingChannel =
+  | "direct"
+  | "walk_in"
+  | "phone"
+  | "zalo"
+  | "corporate"
+  | "other";
+
+export type ReservationSourceType = "ota" | "direct";
+
 export interface Reservation {
   id: string;
   property_id: string;
@@ -56,6 +66,11 @@ export interface Reservation {
   created_at: string;
   updated_at: string;
   reservation_room_allocations?: ReservationRoomAllocation[];
+  booking_code?: string | null;
+  booking_source?: string;
+  booking_channel?: string;
+  source_type?: ReservationSourceType;
+  is_vip?: boolean;
 }
 
 export interface ReservationCreateInput {
@@ -73,6 +88,13 @@ export interface ReservationCreateInput {
   guest_count: number;
   operational_notes?: string;
   guest_notes?: string;
+  booking_channel?: DirectBookingChannel;
+  booking_code?: string | null;
+  is_vip?: boolean;
+}
+
+export interface ReservationUpdateInput extends Partial<ReservationCreateInput> {
+  generate_booking_code?: boolean;
 }
 
 export type ReservationAllocationRole =
