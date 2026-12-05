@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "skills": {
+    "clerk": {
+      "source": "clerk/skills",
+      "sourceType": "github",
+      "skillPath": "skills/clerk/SKILL.md",
+      "computedHash": "a09b3c3fbad457bcec87f25585a0d542ed12dc03065e02ec04e27d5bed854f5a"
+    }
+  }
+}

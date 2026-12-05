@@ -39,7 +39,13 @@ import { registerCheckInOutRoutes } from "./routes/check-in-out";
 import { registerFolioRoutes } from "./routes/folios";
 import { createDiningEvent } from "./services/dining-event-service";
 import { createStaff } from "./services/staff-service";
-import { lockActiveReservationRoom } from "./services/reservation-room";
+import {
+  createReservation,
+  enrichReservationDto,
+  RESERVATION_LIST_SELECT,
+  RESERVATION_STATUSES,
+  updateReservation,
+} from "./services/reservation-service";
 import { createPrivateApiBoundary } from "./operator-auth";
 
 const app = express();
@@ -57,15 +63,6 @@ const SLOW_REQUEST_THRESHOLD_MS = Number.parseInt(
 );
 const VIETNAM_TIME_ZONE = "Asia/Ho_Chi_Minh";
 const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-const RESERVATION_STATUSES = new Set([
-  "pending",
-  "check_in_pending",
-  "checked_in",
-  "check_out_pending",
-  "checked_out",
-  "cancelled",
-  "no_show",
-]);
 const DEFAULT_ALLOWED_ORIGINS = [
   "http://localhost:5173",
   "http://localhost:5174",
@@ -670,75 +667,8 @@ app.get("/api/dashboard/summary", asyncHandler(async (req, res) => {
 
 app.post("/api/reservations", asyncHandler(async (req, res) => {
   setNoStore(res);
-  const body = req.body && typeof req.body === "object" && !Array.isArray(req.body)
-    ? req.body as Record<string, unknown>
-    : {};
-  const errors: ValidationIssue[] = [];
-
-  const propertyId = bodyString(body, "property_id");
-  const primaryRoomId = bodyString(body, "primary_room_id") || null;
-  const guestName = bodyString(body, "guest_name");
-  const checkInDate = bodyString(body, "check_in_date");
-  const checkOutDate = bodyString(body, "check_out_date");
-  const status = bodyString(body, "status") || "pending";
-  const adultCount = bodyInt(body, "adult_count", 1);
-  const childCount = bodyInt(body, "child_count", 0);
-  const infantCount = bodyInt(body, "infant_count", 0);
-  const guestCount = bodyInt(body, "guest_count", adultCount + childCount + infantCount);
-
-  if (!propertyId) errors.push({ field: "property_id", message: "property_id is required" });
-  if (!guestName) errors.push({ field: "guest_name", message: "guest_name is required" });
-  if (guestName.length > 200) errors.push({ field: "guest_name", message: "guest_name must be 200 characters or fewer" });
-  if (!isValidDateKey(checkInDate)) errors.push({ field: "check_in_date", message: "check_in_date must be YYYY-MM-DD" });
-  if (!isValidDateKey(checkOutDate)) errors.push({ field: "check_out_date", message: "check_out_date must be YYYY-MM-DD" });
-  if (isValidDateKey(checkInDate) && isValidDateKey(checkOutDate) && checkInDate >= checkOutDate) {
-    errors.push({ field: "check_out_date", message: "check_out_date must be after check_in_date" });
-  }
-  if (!RESERVATION_STATUSES.has(status)) errors.push({ field: "status", message: "Invalid reservation status" });
-  if (adultCount < 1) errors.push({ field: "adult_count", message: "adult_count must be at least 1" });
-  if (childCount < 0) errors.push({ field: "child_count", message: "child_count must be 0 or greater" });
-  if (infantCount < 0) errors.push({ field: "infant_count", message: "infant_count must be 0 or greater" });
-  if (guestCount < adultCount) errors.push({ field: "guest_count", message: "guest_count must be at least adult_count" });
-
-  if (errors.length > 0) {
-    res.status(400).json({ error: "Invalid reservation", errors });
-    return;
-  }
-
-  const property = await prisma.properties.findUnique({ where: { id: propertyId }, select: { id: true } });
-  if (!property) {
-    res.status(404).json({ error: "Property not found", errors: [{ field: "property_id", message: "Property not found" }] });
-    return;
-  }
-
-  const reservation = await prisma.$transaction(async (tx) => {
-    if (primaryRoomId && !await lockActiveReservationRoom(tx, primaryRoomId, propertyId)) return null;
-    return tx.reservations.create({
-      data: {
-        property_id: propertyId,
-        primary_room_id: primaryRoomId,
-        status,
-        check_in_date: toDateOnly(checkInDate),
-        check_out_date: toDateOnly(checkOutDate),
-        guest_name: guestName,
-        guest_phone: optionalBodyString(body, "guest_phone", 80),
-        guest_email: optionalBodyString(body, "guest_email", 160),
-        adult_count: adultCount,
-        child_count: childCount,
-        infant_count: infantCount,
-        guest_count: guestCount,
-        operational_notes: optionalBodyString(body, "operational_notes", 1000) ?? "booking_source=Manual",
-        guest_notes: optionalBodyString(body, "guest_notes", 1000) ?? "",
-      },
-    });
-  });
-
-  if (!reservation) {
-    res.status(404).json({ error: "Room not found", errors: [{ field: "primary_room_id", message: "Room not found for selected property" }] });
-    return;
-  }
-
-  res.status(201).json(reservation);
+  const result = await createReservation(prisma, req.body, getVietnamToday());
+  res.status(result.status).json(result.body);
 }));
 
 app.get("/api/reservations", asyncHandler(async (req, res) => {
@@ -797,39 +727,8 @@ app.get("/api/reservations", asyncHandler(async (req, res) => {
       where,
       ...pagination,
       orderBy: { check_in_date: "asc" },
-      select: {
-        id: true,
-        property_id: true,
-        primary_room_id: true,
-        status: true,
-        check_in_date: true,
-        check_out_date: true,
-        guest_name: true,
-        guest_phone: true,
-        guest_email: true,
-        adult_count: true,
-        child_count: true,
-        infant_count: true,
-        guest_count: true,
-        operational_notes: true,
-        guest_notes: true,
-        created_at: true,
-        updated_at: true,
-        reservation_room_allocations: {
-          select: {
-            id: true,
-            reservation_id: true,
-            room_id: true,
-            allocation_role: true,
-            sort_order: true,
-            notes: true,
-            created_at: true,
-            updated_at: true,
-          },
-          orderBy: { sort_order: "asc" },
-        },
-      },
-    }),
+      select: RESERVATION_LIST_SELECT,
+    }).then((rows) => rows.map(enrichReservationDto)),
     includeCount ? prisma.reservations.count({ where }) : undefined
   );
 }));
@@ -889,15 +788,19 @@ app.get("/api/stats/occupancy", asyncHandler(async (req, res) => {
 }));
 
 app.get("/api/reservations/:id", asyncHandler(async (req, res) => {
+  setNoStore(res);
   const reservation = await prisma.reservations.findUnique({
     where: { id: req.params.id },
-    include: {
-      reservation_external_refs: true,
-      reservation_room_allocations: true,
-    },
+    select: RESERVATION_LIST_SELECT,
   });
   if (!reservation) return res.status(404).json({ error: "Not found" });
-  res.json(reservation);
+  res.json(enrichReservationDto(reservation));
+}));
+
+app.patch("/api/reservations/:id", asyncHandler(async (req, res) => {
+  setNoStore(res);
+  const result = await updateReservation(prisma, req.params.id, req.body, getVietnamToday());
+  res.status(result.status).json(result.body);
 }));
 
 // =============================================================================

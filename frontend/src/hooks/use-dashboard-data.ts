@@ -59,8 +59,8 @@ export function toDashboardGuest(reservation: Reservation): Guest {
     eta: toCompatibilityDate(reservation.check_in_date),
     etd: toCompatibilityDate(reservation.check_out_date),
     check_in_status: toCompatibilityStatus(reservation.status),
-    booking_source: getCompatibilityBookingSource(reservation),
-    is_vip: LEGACY_VIP_PATTERN.test(reservation.operational_notes || ""),
+    booking_source: reservation.booking_source || getCompatibilityBookingSource(reservation),
+    is_vip: reservation.is_vip ?? LEGACY_VIP_PATTERN.test(reservation.operational_notes || ""),
     guest_count: reservation.guest_count,
     created_at: reservation.created_at,
   };

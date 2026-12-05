@@ -56,7 +56,7 @@ Just_Management/
 | `use*PageData` | hooks | `frontend/src/hooks/use-page-data.ts` | 14 | TanStack Query page-data hooks & room/dining/staff mutations |
 | `getVietnamToday` / date helpers | functions | `frontend/src/lib/vietnam-time.ts` | 14 | `Asia/Ho_Chi_Minh` UTC+7 calendar math |
 | `ingestFileContract` / `ingestKinds` | constants | `backend/src/ingest/contracts.ts` | 11 | Ingest request/summary contracts |
-| `requireIngestOperatorSession` / `syncBoundary` | middleware | `backend/src/sync/auth.ts` | 7 | Operator cookie check + `/api/sync/v1` API-key/origin boundary |
+| `requireIngestOperatorSession` / `syncBoundary` | middleware | `backend/src/sync/auth.ts` | 7 | Clerk operator check (`res.locals.clerkOperator`) + `/api/sync/v1` API-key/origin boundary |
 | `prisma` | PrismaClient | `backend/src/lib/prisma.ts` | 6+DI | Strips `sslcert`/`sslrootcert`/`sslkey` for Azure PG |
 | `passthrough` | function | `backend/src/integrations/one/client.ts` | 6 | WithOne unified passthrough HTTP client |
 
@@ -66,7 +66,14 @@ Just_Management/
 - **Timezone**: Hospitality business day is `Asia/Ho_Chi_Minh` (UTC+7); DB `DATE` fields store UTC midnight with half-open `[check_in_date, check_out_date)`.
 - **Build pipeline**: Root `npm run build` runs `ensure-build-deps.mjs` -> `frontend` build -> `backend` build -> `sync:dist` (copies `frontend/dist/` -> root `dist/` for Express/Hostinger).
 - **No ESLint/Prettier**: Code quality enforced via strict `tsc` (`noUnusedLocals`/`noUnusedParameters` on frontend; `NodeNext` `strict` on backend).
-- **Documentation & Proposals**: Persist architectural consultations, technical discussions, and implementation proposals as `lower-kebab-case.md` reports inside `docs/` per [docs/README.md](docs/README.md) (never in `docs/` root): `docs/analysis/` (consultations/trade-offs), `docs/plans/active/` (active proposals/PRDs), `docs/adr/` (architecture decisions), `docs/reports/` (handoffs/QA), `docs/guides/` (runbooks).
+- **Documentation & Persistent Artifacts (MANDATORY):** Proactively persist durable session outputs in `docs/` per [docs/README.md](docs/README.md) as `lower-kebab-case.md` files (never wait to be asked, never write into `docs/` root, and never include plaintext secrets/keys):
+  - Consultations, system trade-offs, and architecture clarifications -> `docs/analysis/`
+  - Multi-step implementation or cutover plans -> `docs/plans/active/`
+  - Architecture Decision Records -> `docs/adr/`
+  - Deployment guides, provider setup (Clerk/Hostinger/Azure), env & security references -> `docs/guides/deployment/` (or `docs/guides/<topic>/`)
+  - Lighthouse/profiling audits -> `docs/reports/performance/` (`YYYY-MM-DD-<subject>.md`)
+  - Multi-step execution handoffs & QA verification summaries -> `docs/reports/implementation/` or `docs/reports/qa/`
+  - Update existing canonical guides/reports instead of spawning duplicate files; skip persistent files only for trivial one-off Q&A.
 
 ## ANTI-PATTERNS (THIS PROJECT)
 - **Do NOT** revive Track A / Supabase frontend adapters (`VITE_TRACK=A`) or apply `supabase/migrations` SQL (historical only).
@@ -88,7 +95,7 @@ cd backend && npm run verify-ingestion       # Dry-run ingest check (or :disposa
 
 ## NOTES
 - Root `npm run typecheck` checks **frontend only**; run `npm run typecheck -w backend` separately.
-- `package.json` targets Node `22.x`, whereas `Dockerfile` uses `node:20-alpine` and packages `backend/` only.
+- `package.json` targets Node `22.x`, matching `Dockerfile` (`node:22-alpine`, which packages `backend/` only; Hostinger builds monorepo root `npm run build`).
 - Local subtree `AGENTS.md` files are delta-only guardrails; never duplicate root rules there.
 
 ## ENVIRONMENT & DEPLOYMENT TROUBLESHOOTING
