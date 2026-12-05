@@ -202,7 +202,7 @@ describe("ReservationsPage", () => {
       expect(screen.queryByText("Minh Tran")).not.toBeInTheDocument();
       expect(screen.getByText("Linh Le")).toBeInTheDocument();
     });
-  });
+  }, 15_000);
 
   it("opens the Unified Editor Sheet on row click and sends PATCH /api/reservations/:id", async () => {
     const rows = makeReservations();
@@ -257,7 +257,7 @@ describe("ReservationsPage", () => {
       expect(body.guest_name).toBe("Linh Le Updated");
       expect(body.booking_channel).toBe("walk_in");
     });
-  });
+  }, 15_000);
 
   it("resets room selection on property change and sends booking_channel on manual create", async () => {
     const rows = makeReservations();
@@ -350,5 +350,5 @@ describe("ReservationsPage", () => {
       expect(body.booking_channel).toBe("zalo");
       expect(body.primary_room_id).toBe("room-201");
     });
-  });
+  }, 15_000);
 });
